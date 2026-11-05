@@ -1,12 +1,16 @@
 """HTML/JSON document parsing. Must tolerate broken or missing HTML."""
 import json
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urldefrag
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
 from .config import IMPORTANT_TAGS
+
+# Some crawled pages are XML (feeds, sitemaps); parsing them as HTML is fine for us.
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 
 @dataclass
