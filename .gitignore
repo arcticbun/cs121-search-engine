@@ -1,0 +1,20 @@
+# Corpus & generated index (large; graders rebuild from source)
+data/*
+!data/.gitkeep
+index/*
+!index/.gitkeep
+DEV/
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
