@@ -1,5 +1,6 @@
 """Tokenization + stemming. Used identically by the indexer and the query side."""
 import re
+from functools import lru_cache
 
 from nltk.stem import PorterStemmer
 
@@ -12,6 +13,7 @@ def tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
+@lru_cache(maxsize=500_000)  # same words repeat constantly; caching saves most stemming time
 def stem(token: str) -> str:
     return _stemmer.stem(token)
 
