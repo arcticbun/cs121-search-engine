@@ -4,7 +4,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / "data" / "DEV"          # unzip developer.zip into data/
 INDEX_DIR = ROOT / "index"                 # all index files live here
-PARTIAL_DIR = INDEX_DIR / "partial"        # partial indexes flushed during build
 
 # Flush the in-memory index to disk after this many documents.
 # Spec requires >= 3 offloads; ~55k docs / 15k => 4 partial indexes.
