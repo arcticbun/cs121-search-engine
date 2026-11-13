@@ -35,6 +35,18 @@ ANCHOR_POSTINGS_PER_PARTIAL = 2_000_000
 # near-duplicate removal (exact duplicates are still removed).
 NEAR_DUPLICATE_BITS = 3
 
+# Error pages ("soft 404s"): pages the server returned normally but that only
+# say the page doesn't exist. A page is skipped if its title has an error
+# phrase, or if it has fewer than ERROR_PAGE_MAX_TOKENS tokens and its text has
+# one. Bare words like "error" or "forbidden" are deliberately not used: real
+# pages such as "Error Handlers" or "Forbidden Configurations" contain them.
+ERROR_PAGE_MAX_TOKENS = 100
+ERROR_TITLE_PATTERN = (r"not found|\berror 404\b|\b404 error\b|error occurred|access denied"
+                       r"|^\s*(403\s+)?forbidden\s*$")
+ERROR_TEXT_PATTERN = (r"page (was )?not found|\b404\b[^.]{0,30}not found|\berror 404\b"
+                      r"|(could not|cannot|can't|couldn't) be found|does not appear to exist"
+                      r"|requested url[^.]{0,80}was not found|no longer exists")
+
 # PageRank: damping factor, convergence threshold (L1 change between
 # iterations), and an iteration cap.
 PAGERANK_DAMPING = 0.85

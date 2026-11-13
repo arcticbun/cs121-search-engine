@@ -23,6 +23,8 @@ Extra credit implemented so far:
 
   - Duplicate removal: exact duplicates and near-duplicates (SimHash) are
     not indexed.
+  - Error-page removal (Milestone 3 fix): "soft 404" pages that only say a
+    page doesn't exist are not indexed.
   - Word positions in retrieval: exact-phrase and proximity bonuses in
     ranking.
   - Anchor text: link text is indexed for the page the link points to.
@@ -33,12 +35,13 @@ CURRENT INDEX
 -------------
 
   Corpus files                                      55,393
-  Indexed documents (after removing duplicates)     40,856
-  Skipped: same URL / exact dup / near-duplicate    1,612 / 2,970 / 9,955
+  Indexed documents (after removing duplicates)     40,846
+  Skipped: same URL / exact dup / near-duplicate    1,612 / 2,950 / 9,937
+  Skipped: error pages ("soft 404s")               48
   Unique tokens (stemmed)                           1,065,725
-  Total index size on disk                          475,329.3 KB
+  Total index size on disk                          475,314.6 KB
   Partial indexes offloaded before the merge        5 (plus 1 anchor-text partial)
-  Links between corpus pages (PageRank graph)       437,958
+  Links between corpus pages (PageRank graph)       437,910
   Build time                                        86 s
 
 The Milestone 1 report was made before duplicate removal, so it lists 55,393
@@ -122,12 +125,15 @@ HOW THE INDEX WORKS
 2. Tokenize. Text is split into alphanumeric sequences, lowercased, and
    Porter-stemmed with NLTK. Stop words are kept.
 
-3. Skip duplicates. A page is not indexed if its URL (ignoring http/https,
+3. Skip error pages and duplicates. A "soft 404" page, served normally but
+   only saying the page doesn't exist, is not indexed. It's detected by an
+   error phrase in the title (e.g. "page not found") or, on pages under 100
+   tokens, in the text (e.g. "does not appear to exist"). A page is not indexed if its URL (ignoring http/https,
    "www.", and a trailing slash), its exact text, or its 64-bit SimHash
    (within 3 bits) matches a page already indexed. Near-duplicates are found
    by splitting fingerprints into 4 bands of 16 bits, so a new page is only
    compared with pages sharing a band. Kept pages get sequential integer
-   document IDs, and every skip is logged in index/duplicates.tsv.
+   document IDs, and every skip is logged in index/skipped.tsv.
 
 4. Weight important words. Terms in title, h1-h3, b, and strong get a
    boosted term frequency, and the posting records which of those tags the
@@ -176,8 +182,8 @@ INDEX FILES (index/)
   docs.json        Doc ID to URL, title, length, vector norm, and scaled
                    PageRank
   stats.json       Index analytics for the reports
-  duplicates.tsv   Every skipped page, why it was skipped, and the page kept
-                   instead
+  skipped.tsv      Every skipped page, why it was skipped (error page or
+                   which kind of duplicate), and the page kept instead
 
 Each posting has the form:
 

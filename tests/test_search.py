@@ -7,7 +7,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from search_engine.indexer import ANCHOR_BIT, DOCS_FILE, INDEX_FILE, LOOKUP_FILE, build_index  # noqa: E402
+from search_engine.indexer import (  # noqa: E402
+    ANCHOR_BIT, DOCS_FILE, INDEX_FILE, LOOKUP_FILE, build_index, is_error_page,
+)
 from search_engine.search import SearchEngine, _phrase_found, _proximity  # noqa: E402
 
 FILLER = " ".join(f"filler{i}" for i in range(200))
@@ -31,6 +33,10 @@ PAGES = [
     ("http://a.ics.uci.edu/~lopes/", "<p>some other text entirely</p>"),
     # 6: near duplicate of page 2 (one word changed among ~200)
     ("https://c.ics.uci.edu/far2", f"<p>machine {FILLER} learning extra</p>"),
+    # 7: "soft 404" error page that mentions the query words
+    ("https://archive.ics.uci.edu/ml/datasets/bogus",
+     "<title>UCI Machine Learning Repository: Data Set</title>"
+     '<p>machine learning: the dataset "bogus" does not appear to exist</p>'),
 ]
 
 
@@ -58,6 +64,7 @@ def test_duplicates_skipped(built):
     index_dir, stats = built
     assert stats["num_documents"] == 4
     assert stats["duplicates_skipped"] == {"url": 1, "exact": 1, "near": 1}
+    assert stats["error_pages_skipped"] == 1
     urls = [d["url"] for d in json.loads((index_dir / DOCS_FILE).read_text())]
     assert "https://b.ics.uci.edu/ml-copy" not in urls
 
@@ -101,3 +108,18 @@ def test_position_scores():
     assert _proximity([[1], [2]]) == 1.0
     assert _proximity([[0], [9]]) == pytest.approx(0.2)
     assert _proximity([[1], []]) == 0.0
+
+
+def test_error_page_detection():
+    # Real error pages from the corpus.
+    assert is_error_page("error 404 - page not found", "", 230)
+    assert is_error_page("Error Occurred While Processing Request", "", 66)
+    assert is_error_page("Forbidden", "", 12)
+    assert is_error_page("UCI Machine Learning Repository: Data Set",
+                         'the dataset "x" does not appear to exist', 50)
+    # Real pages that contain error-like words must be kept.
+    assert not is_error_page("Forbidden Configurations in Discrete Geometry", "", 1566)
+    assert not is_error_page("Arguments of Error Handlers", "", 355)
+    assert not is_error_page("X.500 Design Goals", "", 87)
+    long_text = "this page could not be found in older notes " * 30
+    assert not is_error_page("Lecture notes", long_text, 300)   # long page: keep

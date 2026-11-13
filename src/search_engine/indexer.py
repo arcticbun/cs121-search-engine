@@ -4,9 +4,11 @@ Pipeline (developer-track constraints):
   1. Walk every JSON file under the data dir. Parse + tokenize + stem each page
      in parallel worker processes, which also fingerprint the page and pull out
      its links.
-  2. Skip duplicates: a page whose URL, exact text, or SimHash (within
+  2. Skip error pages ("soft 404s": pages that only say the page doesn't
+     exist) and duplicates: a page whose URL, exact text, or SimHash (within
      NEAR_DUPLICATE_BITS bits) matches a page already indexed is not indexed.
-     Kept pages get sequential integer doc IDs.
+     Kept pages get sequential integer doc IDs. Every skipped page is logged
+     in skipped.tsv.
   3. Add each kept page's postings to an in-memory dict, and write its links
      to a temporary links file. Every `docs_per_partial` docs, flush the dict
      to a sorted partial index file on disk and clear it (spec: >= 3 flushes).
@@ -48,6 +50,7 @@ import hashlib
 import heapq
 import json
 import math
+import re
 import shutil
 import sys
 import time
@@ -60,6 +63,9 @@ from .config import (
     ANCHOR_WEIGHT,
     DATA_DIR,
     DOCS_PER_PARTIAL,
+    ERROR_PAGE_MAX_TOKENS,
+    ERROR_TEXT_PATTERN,
+    ERROR_TITLE_PATTERN,
     IMPORTANT_TAGS,
     INDEX_DIR,
     NEAR_DUPLICATE_BITS,
@@ -78,9 +84,25 @@ INDEX_FILE = "index.txt"      # final merged inverted index
 LOOKUP_FILE = "lookup.json"   # term -> byte offset of its line in INDEX_FILE
 DOCS_FILE = "docs.json"       # doc_id -> {url, title, length, norm, pr}
 STATS_FILE = "stats.json"     # numbers for the reports
-DUPLICATES_FILE = "duplicates.tsv"   # skipped page -> kind -> page kept instead
+SKIPPED_FILE = "skipped.tsv"  # skipped page -> reason -> page kept instead (duplicates)
 PARTIAL_SUBDIR = "partial"
 LINKS_FILE = "links.tsv"      # temporary, inside PARTIAL_SUBDIR
+
+_ERROR_TITLE = re.compile(ERROR_TITLE_PATTERN, re.IGNORECASE)
+_ERROR_TEXT = re.compile(ERROR_TEXT_PATTERN, re.IGNORECASE)
+
+
+def is_error_page(title: str, text: str, num_tokens: int) -> bool:
+    """True for "soft 404" pages: served normally, but only saying the page is missing.
+
+    Example: the ML repository returns a normal page titled
+    "UCI Machine Learning Repository: Data Set" that says "I'm sorry, the
+    dataset ... does not appear to exist" for any unknown dataset URL. A
+    long page that merely mentions "not found" in its text is kept.
+    """
+    if _ERROR_TITLE.search(title):
+        return True
+    return num_tokens < ERROR_PAGE_MAX_TOKENS and bool(_ERROR_TEXT.search(text))
 
 
 # --------------------------------------------------------------------------- #
@@ -89,12 +111,13 @@ LINKS_FILE = "links.tsv"      # temporary, inside PARTIAL_SUBDIR
 def process_document(path: Path):
     """Parse one page and build everything the main process needs from it.
 
-    Returns (url, title, num_tokens, postings, text_hash, simhash, links), or
-    None if the file couldn't be parsed.
+    Returns (url, title, num_tokens, postings, text_hash, simhash, links,
+    is_error), or None if the file couldn't be parsed.
         postings   term -> [tf, weighted_tf, tags_bitmask, positions]
         text_hash  MD5 of the page text, for exact-duplicate detection
         simhash    64-bit SimHash of the page's tokens, for near-duplicates
         links      unique (target url_key, stemmed anchor terms) pairs
+        is_error   True if the page is an error page (see is_error_page)
     """
     try:
         doc = parse_document(path)
@@ -137,7 +160,8 @@ def process_document(path: Path):
     text_hash = hashlib.md5(doc.text.encode("utf-8", errors="replace")).hexdigest()
     title = doc.important.get("title", "")
     return (doc.url, title, len(tokens), postings, text_hash,
-            compute_simhash_64(tokens), sorted(links))
+            compute_simhash_64(tokens), sorted(links),
+            is_error_page(title, doc.text, len(tokens)))
 
 
 # --------------------------------------------------------------------------- #
@@ -179,6 +203,7 @@ def build_index(
     hash_to_doc: dict[str, int] = {}
     near_index = NearDuplicateIndex(near_duplicate_bits) if near_duplicate_bits >= 0 else None
     duplicate_counts = {"url": 0, "exact": 0, "near": 0}
+    error_pages = 0
 
     if workers == 1:
         results = map(process_document, paths)
@@ -191,15 +216,21 @@ def build_index(
     links_path = partial_dir / LINKS_FILE
     try:
         with open(links_path, "w", encoding="utf-8") as links_out, \
-             open(index_dir / DUPLICATES_FILE, "w", encoding="utf-8") as dup_out:
-            dup_out.write("skipped_url\tkind\tkept_url\n")
+             open(index_dir / SKIPPED_FILE, "w", encoding="utf-8") as skip_out:
+            skip_out.write("skipped_url\treason\tkept_url\n")
             for n, result in enumerate(results, 1):
                 if n % 1000 == 0:
                     print(f"  {n}/{len(paths)} files  ({time.perf_counter() - start:.0f}s)")
                 if result is None:
                     continue
-                url, title, length, postings, text_hash, fingerprint, links = result
+                url, title, length, postings, text_hash, fingerprint, links, is_error = result
                 key = url_key(url)
+
+                # Error pages are dropped entirely; links to them are ignored.
+                if is_error:
+                    error_pages += 1
+                    skip_out.write(f"{url}\terror_page\t-\n")
+                    continue
 
                 # Is this page a duplicate of one we already indexed?
                 kept, kind = key_to_doc.get(key), "url"
@@ -210,7 +241,7 @@ def build_index(
                 if kept is not None:
                     duplicate_counts[kind] += 1
                     key_to_doc.setdefault(key, kept)
-                    dup_out.write(f"{url}\t{kind}\t{docs[kept]['url']}\n")
+                    skip_out.write(f"{url}\t{kind}_duplicate\t{docs[kept]['url']}\n")
                     continue
 
                 doc_id = len(docs)
@@ -240,7 +271,8 @@ def build_index(
         partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
         index.clear()
     num_page_partials = len(partial_paths)
-    print(f"Indexed {len(docs)} docs; skipped duplicates: {duplicate_counts}")
+    print(f"Indexed {len(docs)} docs; skipped {error_pages} error pages and "
+          f"duplicates: {duplicate_counts}")
 
     print("Resolving links (anchor text + link graph)...")
     out_links, anchor_paths, num_edges = process_links(links_path, key_to_doc, len(docs), partial_dir)
@@ -267,6 +299,7 @@ def build_index(
     stats.update({
         "num_files": len(paths),
         "duplicates_skipped": duplicate_counts,
+        "error_pages_skipped": error_pages,
         "num_anchor_partial_indexes": len(anchor_paths),
         "num_links_in_corpus": num_edges,
         "pagerank_iterations": pr_iterations,
