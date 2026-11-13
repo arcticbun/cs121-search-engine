@@ -1,23 +1,45 @@
-"""Entry point: python scripts/search_cli.py — interactive console search."""
+"""Interactive console search.
+
+Usage:
+    python scripts/search_cli.py               # prompt for queries
+    python scripts/search_cli.py -k 10         # show 10 results per query
+"""
+import argparse
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from search_engine.search import search  # noqa: E402
+from search_engine.config import INDEX_DIR  # noqa: E402
+from search_engine.search import SearchEngine  # noqa: E402
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-k", type=int, default=5, help="number of results to show (default 5)")
+    ap.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    args = ap.parse_args()
+
+    start = time.perf_counter()
+    engine = SearchEngine(args.index_dir)
+    print(f"Loaded index metadata for {len(engine.docs):,} pages in "
+          f"{time.perf_counter() - start:.2f} s. Ctrl-D to quit.")
+
     while True:
         try:
             q = input("\nquery> ").strip()
         except (EOFError, KeyboardInterrupt):
+            print()
             break
         if not q:
             continue
         start = time.perf_counter()
-        results = search(q)
+        results = engine.search(q, args.k)
         elapsed = (time.perf_counter() - start) * 1000
-        for i, url in enumerate(results, 1):
-            print(f"{i}. {url}")
-        print(f"({elapsed:.1f} ms)")
+        if not results:
+            print("No results.")
+        for i, r in enumerate(results, 1):
+            print(f"{i}. {r.url}")
+            if r.title:
+                print(f"   {r.title[:80]}")
+        print(f"({len(results)} results in {elapsed:.1f} ms)")
