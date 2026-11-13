@@ -11,7 +11,7 @@ Elasticsearch, and no database. The index is stored as plain files on disk.
 | Milestone | Goal | Status |
 |-----------|------|--------|
 | 1 | Build the inverted index and report its analytics | Done ([report](reports/milestone1.pdf)) |
-| 2 | Boolean AND retrieval: top 5 URLs for test queries | Search implemented; report not yet written |
+| 2 | Boolean AND retrieval: top 5 URLs for test queries | Done ([report](reports/milestone2.pdf)) |
 | 3 | Full search with tf-idf and important-word ranking, under 300 ms per query | In progress |
 
 Extra credit implemented so far:
@@ -192,15 +192,15 @@ pandoc milestone1.md -o milestone1.pdf --pdf-engine=xelatex -V mainfont="Helveti
 
 ## AI Usage
 
-We used Claude (Anthropic), through the Claude Code coding assistant, during
-this project. It helped us:
+We used Claude (Anthropic), through the Claude Code coding assistant, across all
+milestones of this project. It helped us:
 
 - set up the project structure,
 - write and debug the tokenizer, parser, and indexer,
 - implement search, duplicate detection, anchor-text indexing, and PageRank,
 - check the duplicate detector's accuracy on samples of flagged pages,
 - write the pytest tests, and
-- draft and format the Milestone 1 report and this README.
+- draft and format the milestone reports and this README.
 
 We chose the design ourselves, reviewed and tested all AI-generated code
 before committing it, and checked the reported index numbers against the
