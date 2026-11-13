@@ -7,7 +7,7 @@ loaded into memory.
 
 Retrieval is boolean AND: a page must contain every query term (in its text
 or in the anchor text of links pointing at it). If no page contains them all,
-we fall back to pages containing any of them, so the user still gets results.
+or a term isn't in the index, there are no results.
 
 Ranking, for each matching page d:
   1. cosine(q, d) over tf-idf vectors. The page weights are precomputed at
@@ -100,29 +100,21 @@ class SearchEngine:
             return []
         query_tf = Counter(query_terms)
 
-        found = [t for t in (self._read_term(term) for term in query_tf) if t is not None]
-        if not found:
+        found = [self._read_term(term) for term in query_tf]
+        # Boolean AND: a term missing from the index means no page has every term.
+        if any(t is None for t in found):
             return []
         # Rarest term first, so the AND candidate set starts as small as possible.
         found.sort(key=lambda t: len(t.postings))
 
-        # Boolean AND: every query term must be in the index and in the page.
-        matches: dict[str, dict[int, bytes]] = {}
-        if len(found) == len(query_tf):
-            candidates = self._by_doc(found[0].postings)
-            matches[found[0].term] = candidates
-            for t in found[1:]:
-                matches[t.term] = self._by_doc(t.postings, only=candidates)
-                candidates = {d: p for d, p in candidates.items() if d in matches[t.term]}
-                if not candidates:
-                    break
-            all_terms_match = bool(candidates)
-        else:
-            all_terms_match = False
-
-        # Fallback: no page has every term, so rank pages having any of them.
-        if not all_terms_match:
-            matches = {t.term: self._by_doc(t.postings) for t in found}
+        candidates = set(self._by_doc(found[0].postings))
+        for t in found[1:]:
+            candidates &= set(self._by_doc(t.postings, only=candidates))
+            if not candidates:
+                return []
+        # Keep only the postings of pages that contain every term, so pages
+        # matching just some of the terms are never scored.
+        matches = {t.term: self._by_doc(t.postings, only=candidates) for t in found}
 
         scores = self._cosine(found, query_tf, matches)
         top = heapq.nlargest(RERANK_DEPTH, scores.items(), key=lambda item: item[1])

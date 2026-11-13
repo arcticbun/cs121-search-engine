@@ -161,8 +161,8 @@ HOW SEARCH WORKS
    line in index.txt and read just that line.
 
 2. Boolean AND: start from the rarest term's pages and keep only pages that
-   contain every term. If no page has them all, fall back to pages with any
-   of them.
+   contain every term. Only those pages are scored. If no page has them all,
+   or a term isn't in the index, there are no results.
 
 3. Cosine tf-idf: score each match by cosine similarity between the query
    and page tf-idf vectors. Page weights already include the important-tag

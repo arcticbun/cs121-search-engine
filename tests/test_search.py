@@ -95,9 +95,14 @@ def test_search_and_phrase_ranking(built):
         assert urls == ["https://a.ics.uci.edu/ml", "https://a.ics.uci.edu/far"]
         # The ~lopes page never mentions her name; anchor text makes it findable.
         assert "https://a.ics.uci.edu/~lopes" in [r.url for r in engine.search("cristina lopes")]
-        # AND finds nothing -> fall back to pages with any term.
-        assert engine.search("machine welcome")
+        # Strict AND: no page has both terms, or a term isn't indexed -> nothing.
+        assert engine.search("machine welcome") == []
+        assert engine.search("machine zzzznotaword") == []
         assert engine.search("zzzznotaword") == []
+        # Pages with only some of the terms must not leak into AND results.
+        # "cristina" is on pages 1 and 3 (3 via anchor text), "machine" on 1 and 2;
+        # only page 1 has both.
+        assert [r.url for r in engine.search("cristina machine")] == ["https://a.ics.uci.edu/ml"]
     finally:
         engine.close()
 
