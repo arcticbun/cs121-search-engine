@@ -39,11 +39,21 @@ documents and 630,246.2 KB.
 
 ## Setup
 
-Requires Python 3.10 or later.
+Requires Python 3.10 or later. Use either conda or a venv:
 
 ```bash
+# conda
+conda env create -f environment.yml
+conda activate cs121
+
+# or venv
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+```
+
+Then unzip the corpus:
+
+```bash
 unzip /path/to/developer.zip -d data/      # produces data/DEV/<domain>/*.json
 ```
 

@@ -1,0 +1,13 @@
+# Conda environment for the CS 121 search engine.
+#   conda env create -f environment.yml
+#   conda activate cs121
+# Same packages as requirements.txt (for pip/venv users).
+name: cs121
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - beautifulsoup4>=4.12
+  - lxml>=5.0
+  - nltk>=3.8
+  - pytest>=8.0
