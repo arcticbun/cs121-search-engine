@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from search_engine.config import DATA_DIR, DOCS_PER_PARTIAL, INDEX_DIR  # noqa: E402
+from search_engine.config import DATA_DIR, DOCS_PER_PARTIAL, INDEX_DIR, NEAR_DUPLICATE_BITS  # noqa: E402
 from search_engine.indexer import build_index  # noqa: E402
 
 if __name__ == "__main__":
@@ -21,7 +21,10 @@ if __name__ == "__main__":
     ap.add_argument("--docs-per-partial", type=int, default=DOCS_PER_PARTIAL)
     ap.add_argument("--workers", type=int, default=None, help="parser processes (default: all cores)")
     ap.add_argument("--keep-partials", action="store_true", help="don't delete partial indexes after merging")
+    ap.add_argument("--near-dup-bits", type=int, default=NEAR_DUPLICATE_BITS,
+                    help="max SimHash bit difference for near-duplicates (-1 turns near-dup removal off)")
     args = ap.parse_args()
 
-    stats = build_index(args.data_dir, args.index_dir, args.docs_per_partial, args.workers, args.keep_partials)
+    stats = build_index(args.data_dir, args.index_dir, args.docs_per_partial, args.workers,
+                        args.keep_partials, args.near_dup_bits)
     print(json.dumps(stats, indent=2))

@@ -1,36 +1,50 @@
-"""Milestone 1: build the inverted index.
+"""Build the inverted index (Milestone 1, plus duplicates, anchor text and PageRank).
 
 Pipeline (developer-track constraints):
-  1. Walk every JSON file under the data dir, assigning sequential integer doc IDs.
-  2. Parse + tokenize + stem each page (in parallel worker processes) and add its
-     postings to an in-memory dict.
-  3. Every `docs_per_partial` docs, flush that dict to a sorted partial index file
-     on disk and clear it (spec requires >= 3 flushes).
-  4. K-way merge the partial indexes into one final index. During the merge each
-     term's full postings list is in hand, so df/idf are known and the tf-idf
-     weight of every posting is computed and stored.
-  5. Write the lookup table (term -> byte offset), per-document metadata
-     (URL, title, length, vector norm), and stats for the report.
+  1. Walk every JSON file under the data dir. Parse + tokenize + stem each page
+     in parallel worker processes, which also fingerprint the page and pull out
+     its links.
+  2. Skip duplicates: a page whose URL, exact text, or SimHash (within
+     NEAR_DUPLICATE_BITS bits) matches a page already indexed is not indexed.
+     Kept pages get sequential integer doc IDs.
+  3. Add each kept page's postings to an in-memory dict, and write its links
+     to a temporary links file. Every `docs_per_partial` docs, flush the dict
+     to a sorted partial index file on disk and clear it (spec: >= 3 flushes).
+  4. Read the links file back. Resolve each link's target URL to a doc ID
+     (a link to a removed duplicate counts for the copy we kept), then:
+       - build anchor-text postings for the target pages, flushed to their own
+         partial index files, and
+       - build the link graph and run PageRank on it.
+  5. K-way merge all partial indexes into one final index. During the merge
+     each term's full postings list is in hand, so anchor postings are folded
+     into the page postings, and df/idf and every posting's tf-idf weight are
+     computed.
+  6. Write the lookup table (term -> byte offset), per-document metadata
+     (URL, title, length, vector norm, PageRank), and stats.
 
 On-disk formats
 ---------------
 Partial index line:  term \t posting|posting|...
-    partial posting: doc_id,tf,weighted_tf,tags,pos;pos;pos
+    page posting:    doc_id,tf,weighted_tf,tags,pos;pos;pos
+    anchor posting:  doc_id,0,anchor_weight,ANCHOR_BIT,            (no positions)
 
 Final index line (index.txt):  term \t df \t idf \t posting|posting|...
     final posting:   doc_id,tf,weighted_tf,tags,tfidf,pos;pos;pos
 
     tf           raw count of the term in the page body
-    weighted_tf  tf + (tag weight for each occurrence inside an important tag)
-    tags         bitmask of important tags the term appeared in (see TAG_BITS)
+    weighted_tf  tf + tag weight for each occurrence in an important tag
+                    + ANCHOR_WEIGHT for each occurrence in links to the page
+    tags         bitmask of important tags the term appeared in (see TAG_BITS),
+                 plus ANCHOR_BIT if it appeared in anchor text
     tfidf        (1 + log10(weighted_tf)) * log10(N / df)
-    positions    token offsets in the page text (for phrase/proximity search)
+    positions    token offsets in the page text (used for phrase/proximity
+                 ranking); empty when the term only occurs in anchor text
 
-Postings are sorted by doc_id because doc IDs are assigned in order and the
-partials are concatenated in the order they were written.
+Postings in index.txt are sorted by doc_id.
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import math
@@ -41,30 +55,46 @@ from collections import defaultdict
 from multiprocessing import Pool
 from pathlib import Path
 
-from .config import DATA_DIR, DOCS_PER_PARTIAL, IMPORTANT_TAGS, INDEX_DIR
-from .parser import parse_document
+from .config import (
+    ANCHOR_POSTINGS_PER_PARTIAL,
+    ANCHOR_WEIGHT,
+    DATA_DIR,
+    DOCS_PER_PARTIAL,
+    IMPORTANT_TAGS,
+    INDEX_DIR,
+    NEAR_DUPLICATE_BITS,
+)
+from .pagerank import pagerank, scale_ranks
+from .parser import parse_document, url_key
+from .simhash import NearDuplicateIndex, compute_simhash_64
 from .tokenizer import tokenize_and_stem
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
 TAG_BITS = {tag: 1 << i for i, tag in enumerate(IMPORTANT_TAGS)}
+ANCHOR_BIT = 1 << len(IMPORTANT_TAGS)      # term appeared in anchor text (64)
 
 # File names inside the index directory.
 INDEX_FILE = "index.txt"      # final merged inverted index
 LOOKUP_FILE = "lookup.json"   # term -> byte offset of its line in INDEX_FILE
-DOCS_FILE = "docs.json"       # doc_id -> {url, title, length, norm}
-STATS_FILE = "stats.json"     # numbers for the MS1 report
+DOCS_FILE = "docs.json"       # doc_id -> {url, title, length, norm, pr}
+STATS_FILE = "stats.json"     # numbers for the reports
+DUPLICATES_FILE = "duplicates.tsv"   # skipped page -> kind -> page kept instead
 PARTIAL_SUBDIR = "partial"
+LINKS_FILE = "links.tsv"      # temporary, inside PARTIAL_SUBDIR
 
 
 # --------------------------------------------------------------------------- #
 # Per-document processing (runs inside worker processes)
 # --------------------------------------------------------------------------- #
 def process_document(path: Path):
-    """Parse one page and build its local postings.
+    """Parse one page and build everything the main process needs from it.
 
-    Returns (url, title, num_tokens, postings) where postings maps
-    term -> [tf, weighted_tf, tags_bitmask, positions], or None if the
-    file couldn't be parsed.
+    Returns (url, title, num_tokens, postings, text_hash, simhash, links), or
+    None if the file couldn't be parsed.
+        postings   term -> [tf, weighted_tf, tags_bitmask, positions]
+        text_hash  MD5 of the page text, for exact-duplicate detection
+        simhash    64-bit SimHash of the page's tokens, for near-duplicates
+        links      unique (target url_key, stemmed anchor terms) pairs
     """
     try:
         doc = parse_document(path)
@@ -95,8 +125,19 @@ def process_document(path: Path):
             p[1] += weight
             p[2] |= bit
 
+    # Links: keep each (target, anchor text) once; drop links back to this page
+    # and anything that would break the tab-separated links file.
+    own_key = url_key(doc.url)
+    links = set()
+    for target, anchor in doc.links:
+        key = url_key(target)
+        if key and key != own_key and "\t" not in key and "\n" not in key:
+            links.add((key, " ".join(tokenize_and_stem(anchor))))
+
+    text_hash = hashlib.md5(doc.text.encode("utf-8", errors="replace")).hexdigest()
     title = doc.important.get("title", "")
-    return doc.url, title, len(tokens), postings
+    return (doc.url, title, len(tokens), postings, text_hash,
+            compute_simhash_64(tokens), sorted(links))
 
 
 # --------------------------------------------------------------------------- #
@@ -108,10 +149,12 @@ def build_index(
     docs_per_partial: int = DOCS_PER_PARTIAL,
     workers: int | None = None,
     keep_partials: bool = False,
+    near_duplicate_bits: int = NEAR_DUPLICATE_BITS,
 ) -> dict:
     """Build the full index from `data_dir` into `index_dir`. Returns the stats dict.
 
     workers=None uses all CPU cores; workers=1 runs in-process (easier to debug).
+    near_duplicate_bits=-1 turns off near-duplicate removal.
     """
     data_dir, index_dir = Path(data_dir), Path(index_dir)
     paths = sorted(data_dir.rglob("*.json"))
@@ -130,6 +173,13 @@ def build_index(
     partial_paths: list[Path] = []
     docs_in_memory = 0
 
+    # Duplicate detection state. key_to_doc also maps the URLs of skipped
+    # duplicates to the doc kept in their place, so links to them still count.
+    key_to_doc: dict[str, int] = {}
+    hash_to_doc: dict[str, int] = {}
+    near_index = NearDuplicateIndex(near_duplicate_bits) if near_duplicate_bits >= 0 else None
+    duplicate_counts = {"url": 0, "exact": 0, "near": 0}
+
     if workers == 1:
         results = map(process_document, paths)
         pool = None
@@ -138,14 +188,42 @@ def build_index(
         # imap keeps input order, so doc IDs are deterministic across runs.
         results = pool.imap(process_document, paths, chunksize=32)
 
+    links_path = partial_dir / LINKS_FILE
     try:
-        for n, result in enumerate(results, 1):
-            if result is not None:
-                url, title, length, postings = result
+        with open(links_path, "w", encoding="utf-8") as links_out, \
+             open(index_dir / DUPLICATES_FILE, "w", encoding="utf-8") as dup_out:
+            dup_out.write("skipped_url\tkind\tkept_url\n")
+            for n, result in enumerate(results, 1):
+                if n % 1000 == 0:
+                    print(f"  {n}/{len(paths)} files  ({time.perf_counter() - start:.0f}s)")
+                if result is None:
+                    continue
+                url, title, length, postings, text_hash, fingerprint, links = result
+                key = url_key(url)
+
+                # Is this page a duplicate of one we already indexed?
+                kept, kind = key_to_doc.get(key), "url"
+                if kept is None:
+                    kept, kind = hash_to_doc.get(text_hash), "exact"
+                if kept is None and near_index is not None and length > 0:
+                    kept, kind = near_index.find(fingerprint), "near"
+                if kept is not None:
+                    duplicate_counts[kind] += 1
+                    key_to_doc.setdefault(key, kept)
+                    dup_out.write(f"{url}\t{kind}\t{docs[kept]['url']}\n")
+                    continue
+
                 doc_id = len(docs)
                 docs.append({"url": url, "title": title, "length": length})
+                key_to_doc[key] = doc_id
+                hash_to_doc[text_hash] = doc_id
+                if near_index is not None and length > 0:
+                    near_index.add(fingerprint, doc_id)
+
                 for term, (tf, wtf, tags, positions) in postings.items():
                     index[term].append((doc_id, tf, wtf, tags, positions))
+                for target_key, anchor_terms in links:
+                    links_out.write(f"{doc_id}\t{target_key}\t{anchor_terms}\n")
                 docs_in_memory += 1
 
                 # Offload to disk once the in-memory index holds enough docs.
@@ -153,9 +231,6 @@ def build_index(
                     partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
                     index.clear()
                     docs_in_memory = 0
-
-            if n % 1000 == 0:
-                print(f"  {n}/{len(paths)} files  ({time.perf_counter() - start:.0f}s)")
     finally:
         if pool is not None:
             pool.close()
@@ -164,20 +239,39 @@ def build_index(
     if index:
         partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
         index.clear()
+    num_page_partials = len(partial_paths)
+    print(f"Indexed {len(docs)} docs; skipped duplicates: {duplicate_counts}")
 
-    print(f"Wrote {len(partial_paths)} partial indexes; merging...")
-    norms, num_terms = merge_partials(partial_paths, index_dir, len(docs))
+    print("Resolving links (anchor text + link graph)...")
+    out_links, anchor_paths, num_edges = process_links(links_path, key_to_doc, len(docs), partial_dir)
 
-    for doc, norm in zip(docs, norms):
+    print(f"Running PageRank on {len(docs)} pages / {num_edges} links...")
+    ranks, pr_iterations = pagerank(out_links)
+    del out_links
+    scaled = scale_ranks(ranks)
+
+    print(f"Merging {num_page_partials} page + {len(anchor_paths)} anchor partial indexes...")
+    norms, num_terms = merge_partials(partial_paths + anchor_paths, index_dir, len(docs),
+                                      first_anchor_partial=num_page_partials)
+
+    for doc, norm, pr in zip(docs, norms, scaled):
         doc["norm"] = round(norm, 6)
+        doc["pr"] = round(pr, 6)
     with open(index_dir / DOCS_FILE, "w", encoding="utf-8") as f:
         json.dump(docs, f)
 
     if not keep_partials:
         shutil.rmtree(partial_dir, ignore_errors=True)
 
-    stats = _compute_stats(index_dir, len(docs), num_terms, len(partial_paths))
-    stats["build_seconds"] = round(time.perf_counter() - start, 1)
+    stats = _compute_stats(index_dir, len(docs), num_terms, num_page_partials)
+    stats.update({
+        "num_files": len(paths),
+        "duplicates_skipped": duplicate_counts,
+        "num_anchor_partial_indexes": len(anchor_paths),
+        "num_links_in_corpus": num_edges,
+        "pagerank_iterations": pr_iterations,
+        "build_seconds": round(time.perf_counter() - start, 1),
+    })
     with open(index_dir / STATS_FILE, "w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
     return stats
@@ -198,6 +292,64 @@ def flush_partial(index: dict, partial_dir: Path, partial_num: int) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# Links: anchor text and the link graph
+# --------------------------------------------------------------------------- #
+def process_links(links_path: Path, key_to_doc: dict[str, int], num_docs: int, partial_dir: Path):
+    """Turn the links file into anchor-text partial indexes and a link graph.
+
+    Links to pages outside the corpus, and links from a page to itself, are
+    ignored. Returns (out_links, anchor_partial_paths, number_of_edges), where
+    out_links[d] is the sorted list of distinct doc IDs that doc d links to.
+    """
+    out_sets: list[set[int]] = [set() for _ in range(num_docs)]
+    anchor: dict[str, dict[int, int]] = defaultdict(dict)   # term -> doc -> count
+    pairs_in_memory = 0
+    anchor_paths: list[Path] = []
+
+    with open(links_path, encoding="utf-8") as f:
+        for line in f:
+            src, key, terms = line.rstrip("\n").split("\t")
+            target = key_to_doc.get(key)
+            src = int(src)
+            if target is None or target == src:
+                continue
+            out_sets[src].add(target)
+            for term in terms.split():
+                counts = anchor[term]
+                if target in counts:
+                    counts[target] += 1
+                else:
+                    counts[target] = 1
+                    pairs_in_memory += 1
+            if pairs_in_memory >= ANCHOR_POSTINGS_PER_PARTIAL:
+                anchor_paths.append(flush_anchor_partial(anchor, partial_dir, len(anchor_paths)))
+                anchor.clear()
+                pairs_in_memory = 0
+
+    if anchor:
+        anchor_paths.append(flush_anchor_partial(anchor, partial_dir, len(anchor_paths)))
+        anchor.clear()
+
+    out_links = [sorted(s) for s in out_sets]
+    return out_links, anchor_paths, sum(len(t) for t in out_links)
+
+
+def flush_anchor_partial(anchor: dict, partial_dir: Path, partial_num: int) -> Path:
+    """Write anchor-text postings (doc_id,0,weight,ANCHOR_BIT,) in sorted term order."""
+    path = Path(partial_dir) / f"anchor_{partial_num:03d}.txt"
+    with open(path, "w", encoding="utf-8") as f:
+        for term in sorted(anchor):
+            counts = anchor[term]
+            encoded = "|".join(
+                f"{doc_id},0,{counts[doc_id] * ANCHOR_WEIGHT:g},{ANCHOR_BIT},"
+                for doc_id in sorted(counts)
+            )
+            f.write(f"{term}\t{encoded}\n")
+    print(f"  flushed {len(anchor)} anchor terms -> {path.name}")
+    return path
+
+
+# --------------------------------------------------------------------------- #
 # Merge
 # --------------------------------------------------------------------------- #
 def _read_partial(path: Path, partial_num: int):
@@ -208,28 +360,32 @@ def _read_partial(path: Path, partial_num: int):
             yield term, partial_num, postings
 
 
-def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int):
+def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
+                   first_anchor_partial: int | None = None):
     """K-way merge of sorted partial indexes into the final index.
 
+    Partials numbered >= first_anchor_partial hold anchor-text postings.
     Only one line per partial is held in memory at a time (plus the current
     term's postings). Computes tf-idf per posting and each document's vector
     norm (needed for cosine similarity). Returns (norms, num_unique_terms).
     """
+    if first_anchor_partial is None:
+        first_anchor_partial = len(partial_paths)
     streams = [_read_partial(p, i) for i, p in enumerate(partial_paths)]
     sq_sums = [0.0] * num_docs
     lookup: dict[str, int] = {}
 
     with open(Path(index_dir) / INDEX_FILE, "wb") as out:
-        current, chunks = None, []
-        # Tuples sort by term, then partial number -> postings stay in doc_id order.
-        for term, _, postings in heapq.merge(*streams):
+        current, page_chunks, anchor_chunks = None, [], []
+        # Tuples sort by term, then partial number -> page postings stay in doc_id order.
+        for term, num, postings in heapq.merge(*streams):
             if term != current:
                 if current is not None:
-                    _write_term(out, current, chunks, num_docs, sq_sums, lookup)
-                current, chunks = term, []
-            chunks.append(postings)
+                    _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup)
+                current, page_chunks, anchor_chunks = term, [], []
+            (anchor_chunks if num >= first_anchor_partial else page_chunks).append(postings)
         if current is not None:
-            _write_term(out, current, chunks, num_docs, sq_sums, lookup)
+            _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup)
 
     with open(Path(index_dir) / LOOKUP_FILE, "w", encoding="utf-8") as f:
         json.dump(lookup, f)
@@ -237,15 +393,30 @@ def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int):
     return [math.sqrt(s) for s in sq_sums], len(lookup)
 
 
-def _write_term(out, term, chunks, num_docs, sq_sums, lookup) -> None:
-    """Compute tf-idf for one term's postings and append its line to the index."""
-    raw = "|".join(chunks).split("|")
-    df = len(raw)
-    idf = math.log10(num_docs / df)
+def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup) -> None:
+    """Combine one term's postings, compute tf-idf, and append its line to the index."""
+    # Each row: [doc_id, tf, weighted_tf, tags, positions]
+    rows = [p.split(",", 4) for p in "|".join(page_chunks).split("|")] if page_chunks else []
 
+    if anchor_chunks:
+        # Fold anchor counts into the page's own posting, or add an
+        # anchor-only posting if the term never appears on the page itself.
+        by_doc = {int(r[0]): r for r in rows}
+        for p in "|".join(anchor_chunks).split("|"):
+            doc_id, _, wtf, tags, _ = p.split(",", 4)
+            d = int(doc_id)
+            row = by_doc.get(d)
+            if row is None:
+                by_doc[d] = [doc_id, "0", wtf, tags, ""]
+            else:
+                row[2] = f"{float(row[2]) + float(wtf):g}"
+                row[3] = str(int(row[3]) | int(tags))
+        rows = [by_doc[d] for d in sorted(by_doc)]
+
+    df = len(rows)
+    idf = math.log10(num_docs / df)
     encoded = []
-    for posting in raw:
-        doc_id, tf, wtf, tags, positions = posting.split(",")
+    for doc_id, tf, wtf, tags, positions in rows:
         weight = (1 + math.log10(float(wtf))) * idf
         sq_sums[int(doc_id)] += weight * weight
         encoded.append(f"{doc_id},{tf},{wtf},{tags},{weight:.4f},{positions}")
