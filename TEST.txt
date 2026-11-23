@@ -1,0 +1,319 @@
+CS 121 SEARCH ENGINE - MILESTONE 3 EVALUATION
+==========================================
+
+Team: Teddy Dong, Vathsan Sankaranarayanan
+
+SCOPE AND METHOD
+----------------
+
+24 queries: 12 initially weak cases and 12 controls with useful initial
+results. All four required M2 queries are included. Relevance was reviewed
+qualitatively using the returned URLs and titles to identify page topics;
+this is not a precision/recall score from a human-labeled relevance dataset.
+Controls need not have a perfect top five to be useful baseline cases.
+
+The before observations were recorded on November 18, 2026 using the search
+implementation at a12d32c. For the comparison, the same full-corpus postings
+were serialized into that implementation's text index format, with its
+original score precision. This is a controlled implementation baseline, not
+a claim that a new experiment was part of the already-submitted M2 report.
+Before timings used three searches in one process; final timings use a
+fresh process for EVERY query and five searches per process. Background
+load and OS caching can affect comparisons; timings are local observations.
+
+Reproduce the final evaluation after a full index build:
+
+  python scripts/evaluate.py
+  python scripts/evaluate.py --output /tmp/search-results.json
+
+The first search in each process has no application warm-up. Engine startup
+is reported separately, and the operating system's disk cache is not cleared.
+Latency includes tokenization, disk lookup, ranking and creation of the result
+list, but excludes terminal rendering. Top five results are requested.
+The two missing-term cases below use --partial; all others use strict AND.
+The evaluator also confirms that those two cases still return no results
+through the default strict API. Partial matching is not spelling correction.
+
+FINAL MEASUREMENTS - NOVEMBER 19, 2026
+--------------------------------------
+
+Environment: macOS 27.2.1 arm64, Python 3.15.2; beautifulsoup4 4.15.0,
+lxml 6.1.3, NLTK 3.10.4, pytest 9.2.0. Full developer corpus; one build worker.
+
+  Corpus JSON files:                    55,393
+  Indexed documents:                    40,846
+  Unique stemmed terms:                 1,065,726
+  Postings / stored positions:          8,257,937 / 45,482,312
+  Page / anchor partial indexes:        340 / 4
+  Index build time:                     456.9 seconds
+  Retrieval files on disk:              491,439,499 bytes (468.7 MiB)
+  Peak indexing RSS:                    484,212,736 bytes (461.8 MiB)
+  Peak search RSS across query workers: 123,109,376 bytes (117.4 MiB)
+  Worst first/repeated query:           104.5 ms
+  Engine startup (separate):            870.5-881.0 ms
+
+PASS: both measured memory peaks are smaller than the retrieval files.
+RSS includes Python and imported modules. Memory was measured for the full
+build process and each fresh search process, not inferred from file sizes.
+The size comparison includes index.bin, positions.bin, lookup.tsv, docs.json
+and format.json; it excludes logs and temporary partials. 1 MiB = 1,048,576
+bytes. The stats.json KB values use 1,024 bytes per unit.
+
+PASS: all 120 timed searches (24 queries x 5) were under 300 ms, including
+all 24 first searches. The 104.5 ms stress-query first run slightly exceeded
+the preferred 100 ms target; the mandatory 300 ms limit passed.
+
+PASS: 30 focused automated tests; clean-extraction build/search smoke checks;
+complete index audit; and independent membership checks for all 120 displayed
+results. Every strict result contains all indexed query stems (including
+anchor matches). Only cases 21 and 22 use explicitly labeled partial matches.
+Final memory-only changes produced byte-identical index, position, vocabulary
+and document files compared with the preceding full build. Partial files were
+removed after the merge.
+
+Timing table (ms). Query numbers refer to the entries below. Before is the
+maximum of three baseline calls; final is first and maximum of five calls.
+Cases 21/22 compare the old empty AND response with the new opt-in fallback.
+
+  No.   Before max   Final first   Final max   Mode
+  01        197.4         104.5       104.5   AND
+  02         96.4          69.1        69.1   AND
+  03        104.2          63.1        74.2   AND
+  04         24.5          18.1        18.1   AND
+  05         18.2          14.2        14.8   AND
+  06          1.1           1.8         1.8   AND
+  07          7.0           6.5         6.5   AND
+  08          2.7           2.4         2.4   AND
+  09         19.7          11.9        11.9   AND
+  10          7.2           5.6         5.6   AND
+  11         18.3          16.5        16.5   AND
+  12          2.8           4.6         4.6   AND
+  13          7.5           7.8         7.8   AND
+  14          5.0           4.6         4.6   AND
+  15          9.6           8.1         8.1   AND
+  16          4.0           4.4         4.4   AND
+  17          8.4           7.7         7.7   AND
+  18          3.9           4.4         4.4   AND
+  19          1.7           2.7         2.7   AND
+  20          2.6           2.6         2.6   AND
+  21          0.3           4.5         4.5   partial
+  22          0.3           4.1         4.1   partial
+  23          4.7           5.6         5.6   AND
+  24          5.7           5.8         5.8   AND
+
+Observed quality outcomes:
+  - Machine learning: the research group and courses replace the top revision
+    and directory listings; none of those old revision/directory hits remain
+    in the final top five.
+  - Information retrieval: the old course-version duplicates leave the top
+    five; topical IR articles and the MARS research page remain.
+  - Software engineering: degree/program pages replace the isolated slides.
+  - Data mining: a topical data-mining page ranks first, followed by research
+    news, course material, and related research pages.
+  - Security: a substantial security-course notes page ranks first. Some
+    slides remain lower down; they are not categorically banned.
+  - The Lopes, MSWE, Franz and admissions navigational results remain first;
+    Eppstein's homepage becomes first and graph publications remain first for
+    graph algorithms. Other controls retain topical results, though their
+    exact ordering changes (AI now emphasizes research news over courses).
+  - Missing-term cases show labeled topical partial matches, while strict AND
+    remains empty. Numeric-query relevance remains ambiguous as noted below.
+
+Final first-result URLs (an auditable snapshot, not a preferred-URL list in
+ranking code):
+  01. https://www.ics.uci.edu/~thornton/ics32a/Notes/TuplesAndLists/
+  02. https://www.ics.uci.edu/~zhaoxia/publications/GGWald_manuscript/SourceCode/controls.txt
+  03. https://www.informatics.uci.edu/grad/mswe/
+  04. https://www.ics.uci.edu/about/visit/index.php
+  05. http://archive.ics.uci.edu/ml/donation_policy.html
+  06. https://www.informatics.uci.edu/explore/faculty-profiles/cristina-lopes/
+  07. https://cml.ics.uci.edu/?page=events&subPage=mlrg
+  08. https://isg.ics.uci.edu/news/prof-chen-li-became-an-acm-distinguished-member/
+  09. https://www.informatics.uci.edu/grad/mswe/
+  10. https://ngs.ics.uci.edu/multimedia-information-retrieval-at-nus-2/
+  11. https://www.ics.uci.edu/
+  12. https://cml.ics.uci.edu/2010/07/2010_smythaaai/
+  13. https://www.informatics.uci.edu/grad/phd-software-engineering/
+  14. https://ngs.ics.uci.edu/data-mining/
+  15. https://ngs.ics.uci.edu/research/research-papers/computer-vision/
+  16. https://www.ics.uci.edu/grad/admissions/index
+  17. https://www.informatics.uci.edu/impact/undergraduate-alumni-spotlights/
+  18. https://www.ics.uci.edu/~eppstein/index.html
+  19. https://www.ics.uci.edu/faculty/profiles/view_faculty.php?ucinetid=franz
+  20. https://www.ics.uci.edu/~goodrich/teach/ics8/notes/
+  21. https://cml.ics.uci.edu/?page=events&subPage=mlrg
+  22. https://www.informatics.uci.edu/
+  23. https://www.ics.uci.edu/~eppstein/pubs/graph.html
+  24. https://isg.ics.uci.edu/courses/
+
+
+GENERAL CHANGES
+---------------
+
+A. Fixed-size binary postings hold position offsets; positions live in a
+   separate file and are read only for the best 100 candidates. The sorted
+   vocabulary stays on disk with every 128th entry retained in memory. Read
+   postings in blocks and intersect the rarest terms first. Stop words and
+   digits remain indexed; there are no query-specific caches or exclusions.
+
+B. Pivot document-vector normalization around the average norm (slope 0.2),
+   reducing the advantage of tiny pages. Keep title/heading/bold and anchor
+   weights. Set PageRank's weight to 0.05 so generic popular homepages do not
+   overwhelm topical matches after the normalization change.
+
+C. Demote revision/edit/history/diff URLs and directory listings by general
+   URL and title rules. Recognize rev, wiki version, and do/action fields.
+   Ordinary do=show pages and scholarly titles such as "Index of Refraction"
+   are not penalized. Apply the penalties before and after positional reranking.
+
+D. Preserve strict AND by default. With --partial, and only when AND finds
+   nothing, return ranked partial matches with the message:
+   "No page has every term; showing partial matches."
+
+E. Bound indexing memory with partial flushing, one default worker, packed
+   integer positions, streaming tokenization, and count-based SimHash. Large
+   HTML pages use standard-library parser events without a DOM. Hash page text
+   in chunks, release it before fingerprinting, and bound both word caches.
+   Small-page parsing, important fields, links, Unicode chunk boundaries and
+   large-page final positions are covered by regression tests.
+
+No ranking rule checks for a specific evaluation query or preferred URL.
+Soft-404 removal and prevention of partial matches leaking into AND results
+were already present before this evaluation; their regression tests remain.
+
+QUERIES AND INITIAL OBSERVATIONS
+-------------------------------
+
+01. 0 1 2 3 4 5 6 7 8 9 the of and to a in
+    Initially WEAK: 197.4 ms in the baseline, well above the 100 ms target
+    although below the 300 ms limit. A deliberately demanding common-term
+    diagnostic, with no unique semantically correct answer. Changes A and C.
+
+02. 1 2
+    Initially WEAK: tiny slides and numeric .txt files dominated; 96.4 ms.
+    Changes A and B reduce processing cost and tiny-page normalization bias.
+    Numeric data may still rank highly: these two digits do not specify a
+    meaningful topic. We do not claim to solve numeric-query relevance.
+
+03. the of and to a in
+    Initially WEAK: 104.2 ms and a tiny slide ranked first. Changes A and B.
+    Check speed and short-page bias, rather than inventing a relevance answer
+    for an all-stopword query. No stopword removal is used.
+
+04. the
+    Initially WEAK: the top results were mostly isolated slide pages.
+    Change B reduces the near-zero-norm advantage of those pages. This is
+    another diagnostic query rather than a well-defined information need.
+
+05. a
+    Initially WEAK: small slide pages filled the top results. Change B.
+    Check that the ranking is no longer dominated by those tiny pages.
+
+06. cristina lopes
+    CONTROL: the Informatics faculty profile ranked first. Preserve a useful
+    person lookup, with her profile prominent after general ranking changes.
+
+07. machine learning
+    Initially WEAK: an old cbcl wiki revision ranked first, and two directory
+    listings appeared in the top five. Changes B and C promote topical pages
+    while retaining archived material as lower-ranked candidates.
+
+08. ACM
+    CONTROL: an ACM Distinguished Member announcement ranked first, followed
+    by related professional pages. Preserve relevant ACM-related results.
+
+09. master of software engineering
+    CONTROL: the MSWE program page ranked first. Preserve that navigational
+    result and strict matching of all query terms, including stop words.
+
+10. information retrieval
+    Initially WEAK: two old versions of the same course page occupied top-five
+    slots. Change C reduces revision crowding; B balances topicality/popularity.
+    Relevant course and research material should remain retrievable.
+
+11. computer science
+    CONTROL: ICS and graduate computer-science pages were prominent. Preserve
+    useful school/department and program results for this broad subject.
+
+12. artificial intelligence
+    CONTROL: relevant AI course pages and research-related pages appeared.
+    Preserve topical AI material; the exact order of courses and news may change.
+
+13. software engineering
+    Initially WEAK: five individual slides occupied the top five. Change B
+    should favor substantial topical material, including SE program pages.
+
+14. data mining
+    Initially WEAK: an isolated old presentation slide ranked first despite
+    richer course/research pages being available. Change B.
+
+15. computer vision
+    CONTROL: the vision group's events, people, courses and homepage appeared.
+    Preserve vision-group and vision-research material near the top.
+
+16. graduate admissions
+    CONTROL: the ICS graduate-admissions page ranked first and Informatics
+    application guidance was present. Preserve admissions/application results.
+
+17. undergraduate research
+    CONTROL: undergraduate alumni stories and student profiles were prominent.
+    Check that those useful student-focused results are retained. This is a
+    broad exploratory query; not every result is a research-opportunities page.
+
+18. David Eppstein
+    CONTROL: his publications, homepage and contact pages were prominent.
+    Preserve the person lookup and relevant publications.
+
+19. Michael Franz
+    CONTROL: his faculty profile ranked first. Preserve that result.
+
+20. security
+    Initially WEAK: individual presentation slides dominated. Change B reduces
+    tiny-page bias and excessive popularity influence. Prefer substantial
+    security course/research material over an isolated slide or generic home.
+
+21. machine learnign
+    Initially WEAK for usability: no results because of the misspelled term.
+    Change D provides explicitly labeled partial matches when requested.
+    Default AND must still return nothing; no silent typo correction occurs.
+
+22. informatics nonexistentwordzz
+    Initially WEAK for usability: one absent term made AND return nothing.
+    Change D offers labeled Informatics partial matches. This synthetic case
+    tests a general missing-term rule, not a hard-coded spelling dictionary.
+
+23. graph algorithms
+    CONTROL: Eppstein's graph publications ranked first, with related course
+    and theory material. Preserve graph-specific research/course results.
+
+24. database systems
+    CONTROL: teaching and Information Systems Group pages were prominent.
+    Preserve topical database material; change C can also reduce old diff pages.
+
+AUTOMATED CHECKS
+----------------
+
+Run: python -m pytest
+
+Tests cover strict AND and explicit fallback, tag/anchor weights, duplicates,
+soft 404s, PageRank, position scoring, sparse lookup boundaries, position reads
+restricted to the shortlist, general quality penalties, truncated indexes,
+serial/parallel output agreement, and large-document parsing and hashing.
+
+The full-index audit additionally checks every posting's document ID, order,
+TF, TF-IDF, byte offsets, position counts and position bounds, as well as
+document vector norms and corpus accounting. The build must remove its
+temporary partial files after merging.
+
+LIMITATIONS AND DEMO
+-------------------
+
+ASCII tokenization is retained; accent folding remains unimplemented.
+Broad numeric/stopword queries have ambiguous relevance. Partial matching
+can retrieve only the words that actually exist in the index. There is no
+claim of perfect ranking or a universal latency bound for arbitrary input.
+The measured full-index suite checks the required 300 ms limit, including
+each query's first execution after startup.
+
+The live TA demonstration is separate from this code submission. Both team
+members must attend and be able to explain all parts of the implementation.
