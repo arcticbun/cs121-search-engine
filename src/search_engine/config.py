@@ -58,14 +58,22 @@ PAGERANK_MAX_ITERATIONS = 100
 # --------------------------------------------------------------------------- #
 # Search
 # --------------------------------------------------------------------------- #
-# The top RERANK_DEPTH documents by cosine tf-idf are re-scored with the
-# position and PageRank bonuses below.
+# The top RERANK_DEPTH documents by pivoted TF-IDF, PageRank and quality
+# receive the position bonuses below.
 RERANK_DEPTH = 100
 
-# final score = cosine
+# final score = quality_factor * (pivoted_tf_idf
 #             + PHRASE_WEIGHT    * (1 if the query occurs as an exact phrase)
 #             + PROXIMITY_WEIGHT * (query terms / smallest window holding all of them)
-#             + PAGERANK_WEIGHT  * (PageRank, log-scaled to 0..1)
+#             + PAGERANK_WEIGHT  * (PageRank, log-scaled to 0..1))
 PHRASE_WEIGHT = 0.3
 PROXIMITY_WEIGHT = 0.2
-PAGERANK_WEIGHT = 0.15
+# Keep popularity secondary to topical relevance after pivoted normalization;
+# otherwise generic, highly linked homepages dominate broad subject queries.
+PAGERANK_WEIGHT = 0.05
+
+# Pivot the document-vector normalization around the corpus average. A positive
+# intercept prevents a tiny page from winning solely through a near-zero norm.
+NORM_SLOPE = 0.2
+REVISION_PENALTY = 0.5
+DIRECTORY_PENALTY = 0.35

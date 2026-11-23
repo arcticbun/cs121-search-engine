@@ -1,4 +1,4 @@
-"""Disk-based AND retrieval with TF-IDF and position/PageRank bonuses.
+"""Disk-based AND retrieval with pivoted TF-IDF and position/PageRank bonuses.
 
 Only a sparse lexicon directory and document metadata stay in RAM. Fixed-size
 postings contain references to a separate position file, which is read only
@@ -9,6 +9,7 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import re
 import sys
 from array import array
 from bisect import bisect_left
@@ -16,9 +17,10 @@ from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .config import (INDEX_DIR, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
-                     RERANK_DEPTH)
+                     RERANK_DEPTH, NORM_SLOPE, REVISION_PENALTY, DIRECTORY_PENALTY)
 from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE,
                       FORMAT_VERSION, POSTING, POSITION, DiskLookup)
 from .tokenizer import tokenize_and_stem
@@ -35,6 +37,21 @@ class Result:
 class SearchResponse:
     results: list[Result]
     partial: bool = False
+
+
+def _quality_factor(url: str, title: str) -> float:
+    """Demote archived revisions and directory listings without deleting them."""
+    parsed = urlsplit(url)
+    params = parse_qs(parsed.query)
+    factor = 1.0
+    wiki_revision = "/wiki/" in parsed.path and bool(params.get("version"))
+    actions = params.get("do", []) + params.get("action", [])
+    if params.get("rev") or wiki_revision or any(
+            action in {"edit", "revisions", "diff", "history"} for action in actions):
+        factor *= REVISION_PENALTY
+    if re.match(r"^index of(?:\s+/|$)", title.strip(), re.IGNORECASE):
+        factor *= DIRECTORY_PENALTY
+    return factor
 
 
 class SearchEngine:
@@ -55,6 +72,9 @@ class SearchEngine:
             self.index_file = stack.enter_context(open(index_dir / INDEX_FILE, "rb"))
             self.positions_file = stack.enter_context(open(index_dir / POSITIONS_FILE, "rb"))
             self._resources = stack.pop_all()
+        self.average_norm = sum(d["norm"] for d in self.docs) / max(1, len(self.docs)) or 1.0
+        for doc in self.docs:
+            doc["quality"] = _quality_factor(doc["url"], doc.get("title", ""))
 
     def close(self):
         self._resources.close()
@@ -129,8 +149,11 @@ class SearchEngine:
         scores = {}
         for d, dot in dots.items():
             doc = self.docs[d]
-            lexical = dot / ((doc["norm"] or 1.0) * query_norm)
-            scores[d] = lexical + PAGERANK_WEIGHT * doc.get("pr", 0.0)
+            denominator = (1 - NORM_SLOPE) * self.average_norm + NORM_SLOPE * doc["norm"]
+            lexical = dot / (denominator * query_norm)
+            # Apply quality and popularity before shortlisting as well as after
+            # positional scoring, so penalties actually affect the candidate pool.
+            scores[d] = (lexical + PAGERANK_WEIGHT * doc.get("pr", 0.0)) * doc["quality"]
         top = heapq.nlargest(max(k, RERANK_DEPTH), scores, key=lambda d: (scores[d], -d))
         results = []
         for d in top:
@@ -139,7 +162,7 @@ class SearchEngine:
                 positions = {term: self._positions(matches.get(term, {}).get(d)) for term in query_tf}
                 bonus = PHRASE_WEIGHT * _phrase_found([positions[t] for t in query_terms])
                 bonus += PROXIMITY_WEIGHT * _proximity(list(positions.values()))
-                score += bonus
+                score += bonus * self.docs[d]["quality"]
             results.append((score, d))
         results.sort(key=lambda item: (-item[0], item[1]))
         return SearchResponse([Result(self.docs[d]["url"], self.docs[d].get("title", ""), round(score, 4))
