@@ -25,12 +25,8 @@ def _build(tmp_path):
 
 
 def _postings(index_dir, term):
-    lookup = json.loads((index_dir / LOOKUP_FILE).read_text())
-    with open(index_dir / INDEX_FILE, "rb") as f:
-        f.seek(lookup[term])
-        t, df, idf, postings = f.readline().decode().rstrip("\n").split("\t")
-    assert t == term
-    return int(df), [p.split(",") for p in postings.split("|")]
+    from tests.index_helpers import read_postings
+    return read_postings(index_dir, term)
 
 
 def test_stats_and_partials(tmp_path):

@@ -1,40 +1,26 @@
-"""Milestones 2-3: query processing and ranking.
+"""Disk-based AND retrieval with TF-IDF and position/PageRank bonuses.
 
-Memory: only the small term -> byte-offset lookup table and the per-document
-metadata are loaded. For each query term we seek() into index.txt and read
-that one term's postings line from disk; the inverted index itself is never
-loaded into memory.
-
-Retrieval is boolean AND: a page must contain every query term (in its text
-or in the anchor text of links pointing at it). If no page contains them all,
-or a term isn't in the index, there are no results.
-
-Ranking, for each matching page d:
-  1. cosine(q, d) over tf-idf vectors. The page weights are precomputed at
-     index time and already include the important-tag and anchor-text boosts.
-  2. The top RERANK_DEPTH pages by cosine are then re-scored with bonuses for
-       - the query appearing as an exact phrase in the page (word positions),
-       - the query terms appearing close together (smallest window of word
-         positions that contains all of them), and
-       - PageRank (link popularity, scaled to 0..1 at index time).
+Only a sparse lexicon directory and document metadata stay in RAM. Fixed-size
+postings contain references to a separate position file, which is read only
+for shortlisted pages. Partial matching is opt-in and exposed in SearchResponse.
 """
 from __future__ import annotations
 
 import heapq
 import json
 import math
+import sys
+from array import array
+from bisect import bisect_left
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import (
-    INDEX_DIR,
-    PAGERANK_WEIGHT,
-    PHRASE_WEIGHT,
-    PROXIMITY_WEIGHT,
-    RERANK_DEPTH,
-)
-from .indexer import DOCS_FILE, INDEX_FILE, LOOKUP_FILE
+from .config import (INDEX_DIR, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
+                     RERANK_DEPTH)
+from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE,
+                      FORMAT_VERSION, POSTING, POSITION, DiskLookup)
 from .tokenizer import tokenize_and_stem
 
 
@@ -46,117 +32,132 @@ class Result:
 
 
 @dataclass
-class _Term:
-    """One query term's postings line, read from disk."""
-    term: str
-    idf: float
-    postings: list[bytes]     # raw "doc_id,tf,wtf,tags,tfidf,positions" entries
+class SearchResponse:
+    results: list[Result]
+    partial: bool = False
 
 
 class SearchEngine:
     def __init__(self, index_dir: Path = INDEX_DIR):
         index_dir = Path(index_dir)
-        with open(index_dir / LOOKUP_FILE, encoding="utf-8") as f:
-            self.lookup: dict[str, int] = json.load(f)
-        with open(index_dir / DOCS_FILE, encoding="utf-8") as f:
-            self.docs: list[dict] = json.load(f)
-        self.index_file = open(index_dir / INDEX_FILE, "rb")
+        try:
+            metadata = json.loads((index_dir / FORMAT_FILE).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError) as exc:
+            raise ValueError("Index is missing, incomplete, or uses the old format. "
+                             "Run python scripts/build_index.py to rebuild it.") from exc
+        if metadata.get("version") != FORMAT_VERSION or metadata.get("posting_size") != POSTING.size:
+            raise ValueError("Unsupported index format; rebuild with scripts/build_index.py.")
+        with ExitStack() as stack:
+            self.lookup = DiskLookup(index_dir / LOOKUP_FILE)
+            stack.callback(self.lookup.close)
+            with open(index_dir / DOCS_FILE, encoding="utf-8") as f:
+                self.docs = json.load(f)
+            self.index_file = stack.enter_context(open(index_dir / INDEX_FILE, "rb"))
+            self.positions_file = stack.enter_context(open(index_dir / POSITIONS_FILE, "rb"))
+            self._resources = stack.pop_all()
 
-    def close(self) -> None:
-        self.index_file.close()
+    def close(self):
+        self._resources.close()
 
-    # ------------------------------------------------------------------ #
-    # Reading postings from disk
-    # ------------------------------------------------------------------ #
-    def _read_term(self, term: str) -> _Term | None:
-        """Seek to the term's line in index.txt and split it into postings.
+    def __enter__(self):
+        return self
 
-        Postings stay as raw bytes; each one is only parsed further if the
-        page it belongs to is still a candidate.
-        """
-        offset = self.lookup.get(term)
-        if offset is None:
-            return None
+    def __exit__(self, *exc):
+        self.close()
+
+    def _read_postings(self, entry, only=None):
+        """Read fixed-size blocks; keep only surviving candidates when supplied."""
+        offset, df, _ = entry
         self.index_file.seek(offset)
-        _, _, idf, postings = self.index_file.readline().rstrip(b"\n").split(b"\t", 3)
-        return _Term(term, float(idf), postings.split(b"|"))
+        postings = {}
+        remaining = df
+        while remaining:
+            count = min(remaining, 2048)
+            block = self.index_file.read(count * POSTING.size)
+            if len(block) != count * POSTING.size:
+                raise ValueError("Truncated index; rebuild it before searching.")
+            for row in POSTING.iter_unpack(block):
+                doc_id = row[0]
+                if only is None or doc_id in only:
+                    # Ranking needs only score and the position reference.
+                    postings[doc_id] = (row[4], row[5], row[6])
+            remaining -= count
+        return postings
 
-    @staticmethod
-    def _by_doc(postings: list[bytes], only: set[int] | dict | None = None) -> dict[int, bytes]:
-        """Map doc_id -> raw posting, optionally keeping only docs in `only`."""
-        out = {}
-        for p in postings:
-            doc_id = int(p[:p.index(b",")])
-            if only is None or doc_id in only:
-                out[doc_id] = p
-        return out
-
-    # ------------------------------------------------------------------ #
-    # Search
-    # ------------------------------------------------------------------ #
     def search(self, query: str, k: int = 5) -> list[Result]:
+        """Strict AND API: every returned page contains every distinct stem."""
+        return self.search_response(query, k).results
+
+    def search_response(self, query: str, k: int = 5, *, allow_partial: bool = False) -> SearchResponse:
+        if k <= 0:
+            return SearchResponse([])
         query_terms = tokenize_and_stem(query)
         if not query_terms:
-            return []
+            return SearchResponse([])
         query_tf = Counter(query_terms)
+        entries = {term: self.lookup.get(term) for term in query_tf}
+        missing = any(entry is None for entry in entries.values())
+        if missing and not allow_partial:
+            return SearchResponse([])
+        found = sorted(((term, entry) for term, entry in entries.items() if entry is not None),
+                       key=lambda item: item[1][1])
+        if not found:
+            return SearchResponse([])
+        matches = {}
+        candidates = None
+        if not missing:
+            for term, entry in found:
+                postings = self._read_postings(entry, candidates)
+                matches[term] = postings
+                candidates = postings.keys() if candidates is None else candidates & postings.keys()
+                if not candidates:
+                    break
+        partial = missing or not candidates
+        if partial:
+            if not allow_partial:
+                return SearchResponse([])
+            matches = {term: self._read_postings(entry) for term, entry in found}
+        else:
+            matches = {term: {d: rows[d] for d in candidates} for term, rows in matches.items()}
 
-        found = [self._read_term(term) for term in query_tf]
-        # Boolean AND: a term missing from the index means no page has every term.
-        if any(t is None for t in found):
-            return []
-        # Rarest term first, so the AND candidate set starts as small as possible.
-        found.sort(key=lambda t: len(t.postings))
-
-        candidates = set(self._by_doc(found[0].postings))
-        for t in found[1:]:
-            candidates &= set(self._by_doc(t.postings, only=candidates))
-            if not candidates:
-                return []
-        # Keep only the postings of pages that contain every term, so pages
-        # matching just some of the terms are never scored.
-        matches = {t.term: self._by_doc(t.postings, only=candidates) for t in found}
-
-        scores = self._cosine(found, query_tf, matches)
-        top = heapq.nlargest(RERANK_DEPTH, scores.items(), key=lambda item: item[1])
-
-        results = []
-        for doc_id, cosine in top:
-            score = cosine + PAGERANK_WEIGHT * self.docs[doc_id].get("pr", 0.0)
-            if len(query_tf) > 1:
-                term_positions = {term: self._positions(matches.get(term, {}).get(doc_id))
-                                  for term in query_tf}
-                score += PHRASE_WEIGHT * _phrase_found([term_positions[t] for t in query_terms])
-                score += PROXIMITY_WEIGHT * _proximity(list(term_positions.values()))
-            results.append((score, doc_id))
-        results.sort(reverse=True)
-
-        return [Result(self.docs[d]["url"], self.docs[d].get("title", ""), round(s, 4))
-                for s, d in results[:k]]
-
-    def _cosine(self, found: list[_Term], query_tf: Counter, matches: dict) -> dict[int, float]:
-        """Cosine similarity between the query and each matching page.
-
-        Query weights use the same (1 + log10 tf) * idf formula as the pages.
-        """
-        query_weights = {t.term: (1 + math.log10(query_tf[t.term])) * t.idf for t in found}
+        query_weights = {term: (1 + math.log10(query_tf[term])) * entry[2] for term, entry in found}
         query_norm = math.sqrt(sum(w * w for w in query_weights.values())) or 1.0
-
-        dots: dict[int, float] = {}
+        dots = {}
         for term, postings in matches.items():
-            wq = query_weights[term]
-            for doc_id, p in postings.items():
-                weight = float(p.split(b",", 5)[4])
-                dots[doc_id] = dots.get(doc_id, 0.0) + wq * weight
+            for doc_id, (weight, _, _) in postings.items():
+                dots[doc_id] = dots.get(doc_id, 0.0) + query_weights[term] * weight
+        scores = {}
+        for d, dot in dots.items():
+            doc = self.docs[d]
+            lexical = dot / ((doc["norm"] or 1.0) * query_norm)
+            scores[d] = lexical + PAGERANK_WEIGHT * doc.get("pr", 0.0)
+        top = heapq.nlargest(max(k, RERANK_DEPTH), scores, key=lambda d: (scores[d], -d))
+        results = []
+        for d in top:
+            score = scores[d]
+            if len(query_terms) > 1:
+                positions = {term: self._positions(matches.get(term, {}).get(d)) for term in query_tf}
+                bonus = PHRASE_WEIGHT * _phrase_found([positions[t] for t in query_terms])
+                bonus += PROXIMITY_WEIGHT * _proximity(list(positions.values()))
+                score += bonus
+            results.append((score, d))
+        results.sort(key=lambda item: (-item[0], item[1]))
+        return SearchResponse([Result(self.docs[d]["url"], self.docs[d].get("title", ""), round(score, 4))
+                               for score, d in results[:k]], partial=partial)
 
-        return {d: dot / ((self.docs[d]["norm"] or 1.0) * query_norm) for d, dot in dots.items()}
-
-    @staticmethod
-    def _positions(posting: bytes | None) -> list[int]:
-        """Word positions stored in a raw posting ([] if missing or anchor-only)."""
-        if posting is None:
+    def _positions(self, posting):
+        if posting is None or posting[2] == 0:
             return []
-        raw = posting.split(b",", 5)[5]
-        return [int(x) for x in raw.split(b";")] if raw else []
+        _, offset, count = posting
+        self.positions_file.seek(offset)
+        raw = self.positions_file.read(count * POSITION.size)
+        if len(raw) != count * POSITION.size:
+            raise ValueError("Truncated positions file; rebuild the index.")
+        values = array("I")
+        values.frombytes(raw)
+        if sys.byteorder != "little":
+            values.byteswap()
+        return values
 
 
 # --------------------------------------------------------------------------- #
@@ -170,43 +171,50 @@ def _phrase_found(positions: list[list[int]]) -> float:
     """
     if not all(positions):
         return 0.0
-    later = [set(ps) for ps in positions[1:]]
-    for p in positions[0]:
-        if all(p + i in s for i, s in enumerate(later, 1)):
+    # Positions are sorted. Binary search avoids allocating large temporary sets
+    # for frequent terms, and stops as soon as one phrase occurrence is found.
+    anchor = min(range(len(positions)), key=lambda i: len(positions[i]))
+    for position in positions[anchor]:
+        start = position - anchor
+        for i, ps in enumerate(positions):
+            if i == anchor:
+                continue
+            at = bisect_left(ps, start + i)
+            if at == len(ps) or ps[at] != start + i:
+                break
+        else:
             return 1.0
     return 0.0
-
 
 def _proximity(positions: list[list[int]]) -> float:
     """How close together the distinct query terms appear, from 0 to 1.
 
     positions[i] holds the page positions of the i-th distinct query term.
     Finds the smallest span of positions containing at least one occurrence of
-    every term (a sliding window over all occurrences sorted by position) and
+    every term (one heap cursor per sorted position list) and
     returns (number of terms) / (span length). Adjacent terms give 1.0; terms
     far apart give a value near 0.
     """
     if len(positions) < 2 or not all(positions):
         return 0.0
 
-    events = sorted((p, i) for i, ps in enumerate(positions) for p in ps)
-    need = len(positions)
-    counts = [0] * need
-    have = 0
+    # Smallest range covering one entry from each sorted position list. Only
+    # one cursor per term is kept, rather than sorting all occurrences together.
+    heap = [(ps[0], i, 0) for i, ps in enumerate(positions)]
+    heapq.heapify(heap)
+    right = max(ps[0] for ps in positions)
     best = math.inf
-    left = 0
-    for right, (pos, term) in enumerate(events):
-        if counts[term] == 0:
-            have += 1
-        counts[term] += 1
-        while have == need:
-            left_pos, left_term = events[left]
-            best = min(best, pos - left_pos + 1)
-            counts[left_term] -= 1
-            if counts[left_term] == 0:
-                have -= 1
-            left += 1
-    return need / best if best != math.inf else 0.0
+    while heap:
+        left, term, offset = heapq.heappop(heap)
+        best = min(best, right - left + 1)
+        offset += 1
+        if offset == len(positions[term]):
+            break
+        value = positions[term][offset]
+        right = max(right, value)
+        heapq.heappush(heap, (value, term, offset))
+    return len(positions) / best if best != math.inf else 0.0
+
 
 
 # --------------------------------------------------------------------------- #

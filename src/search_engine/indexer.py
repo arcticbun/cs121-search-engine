@@ -30,19 +30,11 @@ Partial index line:  term \t posting|posting|...
     page posting:    doc_id,tf,weighted_tf,tags,pos;pos;pos
     anchor posting:  doc_id,0,anchor_weight,ANCHOR_BIT,            (no positions)
 
-Final index line (index.txt):  term \t df \t idf \t posting|posting|...
-    final posting:   doc_id,tf,weighted_tf,tags,tfidf,pos;pos;pos
+Final files: index.bin holds fixed-size postings and positions.bin holds token
+positions. lookup.tsv maps each term to its offset, df and idf. See storage.py
+for the binary layout. Raw TF, weighted TF, tag bits and TF-IDF are retained;
+anchor-only postings have no positions. Postings are sorted by document ID.
 
-    tf           raw count of the term in the page body
-    weighted_tf  tf + tag weight for each occurrence in an important tag
-                    + ANCHOR_WEIGHT for each occurrence in links to the page
-    tags         bitmask of important tags the term appeared in (see TAG_BITS),
-                 plus ANCHOR_BIT if it appeared in anchor text
-    tfidf        (1 + log10(weighted_tf)) * log10(N / df)
-    positions    token offsets in the page text (used for phrase/proximity
-                 ranking); empty when the term only occurs in anchor text
-
-Postings in index.txt are sorted by doc_id.
 """
 from __future__ import annotations
 
@@ -78,15 +70,14 @@ from .pagerank import pagerank, scale_ranks
 from .parser import parse_document, url_key
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
+from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE,
+                      FORMAT_FILE, FORMAT_VERSION, POSTING, POSITION)
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
 TAG_BITS = {tag: 1 << i for i, tag in enumerate(IMPORTANT_TAGS)}
 ANCHOR_BIT = 1 << len(IMPORTANT_TAGS)      # term appeared in anchor text (64)
 
 # File names inside the index directory.
-INDEX_FILE = "index.txt"      # final merged inverted index
-LOOKUP_FILE = "lookup.json"   # term -> byte offset of its line in INDEX_FILE
-DOCS_FILE = "docs.json"       # doc_id -> {url, title, length, norm, pr}
 STATS_FILE = "stats.json"     # numbers for the reports
 SKIPPED_FILE = "skipped.tsv"  # skipped page -> reason -> page kept instead (duplicates)
 PARTIAL_SUBDIR = "partial"
@@ -227,6 +218,8 @@ def build_index(
     shutil.rmtree(partial_dir, ignore_errors=True)
     partial_dir.mkdir(parents=True, exist_ok=True)
 
+    # A failed rebuild must not look like a complete, compatible index.
+    (index_dir / FORMAT_FILE).unlink(missing_ok=True)
     start = time.perf_counter()
     print(f"Indexing {len(paths)} files from {data_dir}")
 
@@ -354,6 +347,13 @@ def build_index(
     if not keep_partials:
         shutil.rmtree(partial_dir, ignore_errors=True)
 
+    # Retire only known generated files from the previous format after success.
+    for legacy_name in ("index.txt", "lookup.json"):
+        (index_dir / legacy_name).unlink(missing_ok=True)
+
+    with open(index_dir / FORMAT_FILE, "w", encoding="utf-8") as f:
+        json.dump({"version": FORMAT_VERSION, "posting_size": POSTING.size}, f)
+
     stats = _compute_stats(index_dir, len(docs), num_terms, num_page_partials)
     stats.update({
         "num_files": len(paths),
@@ -464,34 +464,34 @@ def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
     Partials numbered >= first_anchor_partial hold anchor-text postings.
     Only one line per partial is held in memory at a time (plus the current
     term's postings). Computes tf-idf per posting and each document's vector
-    norm (needed for cosine similarity). Returns (norms, num_unique_terms).
+    norm (used by pivoted normalization). Returns (norms, num_unique_terms).
     """
     if first_anchor_partial is None:
         first_anchor_partial = len(partial_paths)
     streams = [_read_partial(p, i) for i, p in enumerate(partial_paths)]
     sq_sums = [0.0] * num_docs
-    lookup: dict[str, int] = {}
+    num_terms = 0
 
-    with open(Path(index_dir) / INDEX_FILE, "wb") as out:
+    with open(Path(index_dir) / INDEX_FILE, "wb") as out, \
+         open(Path(index_dir) / POSITIONS_FILE, "wb") as positions_out, \
+         open(Path(index_dir) / LOOKUP_FILE, "w", encoding="utf-8") as lookup:
         current, page_chunks, anchor_chunks = None, [], []
         # Tuples sort by term, then partial number -> page postings stay in doc_id order.
         for term, num, postings in heapq.merge(*streams):
             if term != current:
                 if current is not None:
-                    _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup)
+                    _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup, positions_out)
+                num_terms += 1
                 current, page_chunks, anchor_chunks = term, [], []
             (anchor_chunks if num >= first_anchor_partial else page_chunks).append(postings)
         if current is not None:
-            _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup)
+            _write_term(out, current, page_chunks, anchor_chunks, num_docs, sq_sums, lookup, positions_out)
 
-    with open(Path(index_dir) / LOOKUP_FILE, "w", encoding="utf-8") as f:
-        json.dump(lookup, f)
-
-    return [math.sqrt(s) for s in sq_sums], len(lookup)
+    return [math.sqrt(s) for s in sq_sums], num_terms
 
 
-def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup) -> None:
-    """Combine one term's postings, compute tf-idf, and append its line to the index."""
+def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup, positions_out) -> None:
+    """Combine a term's postings and write binary records plus its lookup row."""
     # Each row: [doc_id, tf, weighted_tf, tags, positions]
     rows = [p.split(",", 4) for p in "|".join(page_chunks).split("|")] if page_chunks else []
 
@@ -512,14 +512,19 @@ def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup
 
     df = len(rows)
     idf = math.log10(num_docs / df)
-    encoded = []
+    lookup.write(f"{term}\t{out.tell()}\t{df}\t{idf:.12g}\n")
     for doc_id, tf, wtf, tags, positions in rows:
         weight = (1 + math.log10(float(wtf))) * idf
         sq_sums[int(doc_id)] += weight * weight
-        encoded.append(f"{doc_id},{tf},{wtf},{tags},{weight:.4f},{positions}")
-
-    lookup[term] = out.tell()
-    out.write(f"{term}\t{df}\t{idf:.6f}\t{'|'.join(encoded)}\n".encode("utf-8"))
+        offset = positions_out.tell()
+        count = 0
+        if positions:
+            # Stream values rather than duplicating a large term's entire list.
+            for position in re.finditer(r"[0-9]+", positions):
+                positions_out.write(POSITION.pack(int(position.group())))
+                count += 1
+        out.write(POSTING.pack(int(doc_id), int(tf), float(wtf), int(tags),
+                               weight, offset, count))
 
 
 # --------------------------------------------------------------------------- #
@@ -528,7 +533,7 @@ def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup
 def _compute_stats(index_dir: Path, num_docs: int, num_terms: int, num_partials: int) -> dict:
     index_dir = Path(index_dir)
     kb = lambda name: round((index_dir / name).stat().st_size / 1024, 1)
-    sizes = {name: kb(name) for name in (INDEX_FILE, LOOKUP_FILE, DOCS_FILE)
+    sizes = {name: kb(name) for name in (INDEX_FILE, POSITIONS_FILE, LOOKUP_FILE, DOCS_FILE, FORMAT_FILE)
              if (index_dir / name).exists()}
     return {
         "num_documents": num_docs,

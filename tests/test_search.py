@@ -53,11 +53,9 @@ def built(tmp_path_factory):
 
 
 def _postings(index_dir, term):
-    lookup = json.loads((index_dir / LOOKUP_FILE).read_text())
-    with open(index_dir / INDEX_FILE, "rb") as f:
-        f.seek(lookup[term])
-        _, df, _, postings = f.readline().decode().rstrip("\n").split("\t")
-    return {int(p.split(",")[0]): p.split(",") for p in postings.split("|")}
+    from tests.index_helpers import read_postings
+    _, rows = read_postings(index_dir, term)
+    return {int(row[0]): row for row in rows}
 
 
 def test_duplicates_skipped(built):
