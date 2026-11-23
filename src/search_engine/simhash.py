@@ -12,7 +12,7 @@ from functools import lru_cache
 from hashlib import md5
 
 
-@lru_cache(maxsize=500_000)
+@lru_cache(maxsize=20_000)
 def _word_hash(word: str) -> int:
     """64-bit hash of a word: the first 16 hex digits of its MD5.
 
@@ -42,11 +42,13 @@ def compute_simhash_64(words: list[str]) -> int:
     under 80% of their words; with log weights that false-positive rate fell
     to ~2%.
     """
-    if not words:
-        return 0
+    return compute_simhash_counts(Counter(words).items())
 
+
+def compute_simhash_counts(counts):
+    """Fingerprint already-counted terms without materializing all occurrences."""
     v = [0.0] * 64
-    for word, count in Counter(words).items():
+    for word, count in counts:
         h = _word_hash(word)
         weight = 1.0 + math.log(count)
         for i in range(64):

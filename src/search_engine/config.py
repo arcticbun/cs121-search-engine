@@ -9,8 +9,10 @@ INDEX_DIR = ROOT / "index"                 # all index files live here
 # Indexing
 # --------------------------------------------------------------------------- #
 # Flush the in-memory index to disk after this many (non-duplicate) documents.
-# Spec requires >= 3 offloads; ~45k kept docs / 10k => 5 partial indexes.
-DOCS_PER_PARTIAL = 10_000
+# Smaller partials limit memory even for pages with many unique words.
+DOCS_PER_PARTIAL = 1_000
+MAX_PARTIAL_POSTINGS = 100_000
+MAX_PARTIAL_POSITIONS = 500_000
 
 # Extra weight given to terms appearing in important HTML tags.
 IMPORTANT_TAGS = {
@@ -28,7 +30,7 @@ ANCHOR_WEIGHT = 1.5
 
 # Anchor-text postings are built after the main pass and also offloaded to
 # disk, once this many (term, doc) pairs are held in memory.
-ANCHOR_POSTINGS_PER_PARTIAL = 2_000_000
+ANCHOR_POSTINGS_PER_PARTIAL = 100_000
 
 # Two pages whose 64-bit SimHashes differ in at most this many bits are
 # near-duplicates; the later one is not indexed. Set to -1 to turn off

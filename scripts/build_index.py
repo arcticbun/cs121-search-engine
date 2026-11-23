@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/build_index.py                       # full corpus in data/DEV
-    python scripts/build_index.py --data-dir data/DEV/aiclub_ics_uci_edu --docs-per-partial 50
+    python scripts/build_index.py --data-dir data/DEV/aiclub_ics_uci_edu --index-dir /tmp/cs121-small-index
 """
 import argparse
 import json
@@ -19,7 +19,7 @@ if __name__ == "__main__":
     ap.add_argument("--data-dir", type=Path, default=DATA_DIR)
     ap.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     ap.add_argument("--docs-per-partial", type=int, default=DOCS_PER_PARTIAL)
-    ap.add_argument("--workers", type=int, default=None, help="parser processes (default: all cores)")
+    ap.add_argument("--workers", type=int, default=None, help="parser processes (default: 1 to limit memory)")
     ap.add_argument("--keep-partials", action="store_true", help="don't delete partial indexes after merging")
     ap.add_argument("--near-dup-bits", type=int, default=NEAR_DUPLICATE_BITS,
                     help="max SimHash bit difference for near-duplicates (-1 turns near-dup removal off)")

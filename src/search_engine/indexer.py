@@ -1,17 +1,17 @@
 """Build the inverted index (Milestone 1, plus duplicates, anchor text and PageRank).
 
 Pipeline (developer-track constraints):
-  1. Walk every JSON file under the data dir. Parse + tokenize + stem each page
-     in parallel worker processes, which also fingerprint the page and pull out
-     its links.
+  1. Walk every JSON file under the data dir. Parse + tokenize + stem each page,
+     fingerprint it and extract links. Use one process by default; optional
+     parallel workers use a bounded queue.
   2. Skip error pages ("soft 404s": pages that only say the page doesn't
      exist) and duplicates: a page whose URL, exact text, or SimHash (within
      NEAR_DUPLICATE_BITS bits) matches a page already indexed is not indexed.
      Kept pages get sequential integer doc IDs. Every skipped page is logged
      in skipped.tsv.
   3. Add each kept page's postings to an in-memory dict, and write its links
-     to a temporary links file. Every `docs_per_partial` docs, flush the dict
-     to a sorted partial index file on disk and clear it (spec: >= 3 flushes).
+     to a temporary links file. Flush the dict at document, posting or position
+     limits, and before large files in serial mode (spec: >= 3 flushes).
   4. Read the links file back. Resolve each link's target URL to a doc ID
      (a link to a removed duplicate counts for the copy we kept), then:
        - build anchor-text postings for the target pages, flushed to their own
@@ -47,6 +47,7 @@ Postings in index.txt are sorted by doc_id.
 from __future__ import annotations
 
 import hashlib
+import gc
 import heapq
 import json
 import math
@@ -54,7 +55,8 @@ import re
 import shutil
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from array import array
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -63,6 +65,8 @@ from .config import (
     ANCHOR_WEIGHT,
     DATA_DIR,
     DOCS_PER_PARTIAL,
+    MAX_PARTIAL_POSTINGS,
+    MAX_PARTIAL_POSITIONS,
     ERROR_PAGE_MAX_TOKENS,
     ERROR_TEXT_PATTERN,
     ERROR_TITLE_PATTERN,
@@ -72,8 +76,8 @@ from .config import (
 )
 from .pagerank import pagerank, scale_ranks
 from .parser import parse_document, url_key
-from .simhash import NearDuplicateIndex, compute_simhash_64
-from .tokenizer import tokenize_and_stem
+from .simhash import NearDuplicateIndex, compute_simhash_counts
+from .tokenizer import tokenize_and_stem, iter_stems
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
 TAG_BITS = {tag: 1 << i for i, tag in enumerate(IMPORTANT_TAGS)}
@@ -105,8 +109,16 @@ def is_error_page(title: str, text: str, num_tokens: int) -> bool:
     return num_tokens < ERROR_PAGE_MAX_TOKENS and bool(_ERROR_TEXT.search(text))
 
 
+def _text_hash(text: str) -> str:
+    """Hash text without allocating a second whole-page UTF-8 buffer."""
+    digest = hashlib.md5()
+    for start in range(0, len(text), 65536):
+        digest.update(text[start:start + 65536].encode("utf-8", errors="replace"))
+    return digest.hexdigest()
+
+
 # --------------------------------------------------------------------------- #
-# Per-document processing (runs inside worker processes)
+# Per-document processing (serial by default, or inside worker processes)
 # --------------------------------------------------------------------------- #
 def process_document(path: Path):
     """Parse one page and build everything the main process needs from it.
@@ -128,11 +140,12 @@ def process_document(path: Path):
     postings: dict[str, list] = {}
 
     # Body text: every occurrence counts once and records its position.
-    tokens = tokenize_and_stem(doc.text)
-    for pos, term in enumerate(tokens):
+    num_tokens = 0
+    for pos, term in enumerate(iter_stems(doc.text)):
+        num_tokens += 1
         p = postings.get(term)
         if p is None:
-            p = postings[term] = [0, 0.0, 0, []]
+            p = postings[term] = [0, 0.0, 0, array("I")]
         p[0] += 1
         p[1] += 1.0
         p[3].append(pos)
@@ -141,10 +154,10 @@ def process_document(path: Path):
     # (This text is also part of the body, so these are bonuses on top.)
     for tag, text in doc.important.items():
         weight, bit = IMPORTANT_TAGS[tag], TAG_BITS[tag]
-        for term in tokenize_and_stem(text):
+        for term in iter_stems(text):
             p = postings.get(term)
             if p is None:
-                p = postings[term] = [0, 0.0, 0, []]
+                p = postings[term] = [0, 0.0, 0, array("I")]
             p[1] += weight
             p[2] |= bit
 
@@ -157,16 +170,37 @@ def process_document(path: Path):
         if key and key != own_key and "\t" not in key and "\n" not in key:
             links.add((key, " ".join(tokenize_and_stem(anchor))))
 
-    text_hash = hashlib.md5(doc.text.encode("utf-8", errors="replace")).hexdigest()
+    text_hash = _text_hash(doc.text)
     title = doc.important.get("title", "")
-    return (doc.url, title, len(tokens), postings, text_hash,
-            compute_simhash_64(tokens), sorted(links),
-            is_error_page(title, doc.text, len(tokens)))
+    url = doc.url
+    error = is_error_page(title, doc.text, num_tokens)
+    # Token counts and postings now contain everything fingerprinting needs.
+    # Do not retain a giant page's text while filling the per-word hash cache.
+    del doc
+    return (url, title, num_tokens, postings, text_hash,
+            compute_simhash_counts((term, p[0]) for term, p in postings.items() if p[0]),
+            sorted(links), error)
 
 
 # --------------------------------------------------------------------------- #
 # Build
 # --------------------------------------------------------------------------- #
+def _bounded_documents(pool, paths, workers):
+    """Keep at most two documents per worker in flight, in input order."""
+    paths = iter(paths)
+    pending = deque()
+    for _ in range(workers * 2):
+        path = next(paths, None)
+        if path is None:
+            break
+        pending.append(pool.apply_async(process_document, (path,)))
+    while pending:
+        yield pending.popleft().get()
+        path = next(paths, None)
+        if path is not None:
+            pending.append(pool.apply_async(process_document, (path,)))
+
+
 def build_index(
     data_dir: Path = DATA_DIR,
     index_dir: Path = INDEX_DIR,
@@ -177,10 +211,14 @@ def build_index(
 ) -> dict:
     """Build the full index from `data_dir` into `index_dir`. Returns the stats dict.
 
-    workers=None uses all CPU cores; workers=1 runs in-process (easier to debug).
+    workers=None defaults to one process to limit aggregate memory.
+    Explicit workers>1 uses a bounded queue and deterministic document order.
     near_duplicate_bits=-1 turns off near-duplicate removal.
     """
     data_dir, index_dir = Path(data_dir), Path(index_dir)
+    workers = 1 if workers is None else workers
+    if workers < 1 or docs_per_partial < 1:
+        raise ValueError("workers and docs_per_partial must be positive")
     paths = sorted(data_dir.rglob("*.json"))
     if not paths:
         raise SystemExit(f"No JSON files found under {data_dir}")
@@ -196,6 +234,7 @@ def build_index(
     docs: list[dict] = []                         # doc_id -> metadata
     partial_paths: list[Path] = []
     docs_in_memory = 0
+    partial_postings = partial_positions = 0
 
     # Duplicate detection state. key_to_doc also maps the URLs of skipped
     # duplicates to the doc kept in their place, so links to them still count.
@@ -206,12 +245,11 @@ def build_index(
     error_pages = 0
 
     if workers == 1:
-        results = map(process_document, paths)
+        results = iter(paths)
         pool = None
     else:
         pool = Pool(workers)
-        # imap keeps input order, so doc IDs are deterministic across runs.
-        results = pool.imap(process_document, paths, chunksize=32)
+        results = _bounded_documents(pool, paths, workers)
 
     links_path = partial_dir / LINKS_FILE
     try:
@@ -219,6 +257,18 @@ def build_index(
              open(index_dir / SKIPPED_FILE, "w", encoding="utf-8") as skip_out:
             skip_out.write("skipped_url\treason\tkept_url\n")
             for n, result in enumerate(results, 1):
+                if pool is None:
+                    # Release the previous page before parsing the next. Large
+                    # JSON/HTML documents must not overlap a buffered partial.
+                    postings = links = positions = None
+                    if result.stat().st_size > 1_000_000:
+                        if index:
+                            partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
+                            index.clear()
+                            docs_in_memory = 0
+                            partial_postings = partial_positions = 0
+                        gc.collect()
+                    result = process_document(result)
                 if n % 1000 == 0:
                     print(f"  {n}/{len(paths)} files  ({time.perf_counter() - start:.0f}s)")
                 if result is None:
@@ -256,15 +306,20 @@ def build_index(
                 for target_key, anchor_terms in links:
                     links_out.write(f"{doc_id}\t{target_key}\t{anchor_terms}\n")
                 docs_in_memory += 1
+                partial_postings += len(postings)
+                partial_positions += length
 
                 # Offload to disk once the in-memory index holds enough docs.
-                if docs_in_memory >= docs_per_partial:
+                if (docs_in_memory >= docs_per_partial
+                        or partial_postings >= MAX_PARTIAL_POSTINGS
+                        or partial_positions >= MAX_PARTIAL_POSITIONS):
                     partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
                     index.clear()
                     docs_in_memory = 0
+                    partial_postings = partial_positions = 0
     finally:
         if pool is not None:
-            pool.close()
+            pool.terminate()
             pool.join()
 
     if index:
@@ -274,8 +329,12 @@ def build_index(
     print(f"Indexed {len(docs)} docs; skipped {error_pages} error pages and "
           f"duplicates: {duplicate_counts}")
 
+    # Fingerprints are no longer needed; release them before graph construction.
+    del hash_to_doc, near_index, results
     print("Resolving links (anchor text + link graph)...")
     out_links, anchor_paths, num_edges = process_links(links_path, key_to_doc, len(docs), partial_dir)
+
+    del key_to_doc
 
     print(f"Running PageRank on {len(docs)} pages / {num_edges} links...")
     ranks, pr_iterations = pagerank(out_links)
@@ -315,11 +374,16 @@ def flush_partial(index: dict, partial_dir: Path, partial_num: int) -> Path:
     path = Path(partial_dir) / f"partial_{partial_num:03d}.txt"
     with open(path, "w", encoding="utf-8") as f:
         for term in sorted(index):
-            encoded = "|".join(
-                f"{doc_id},{tf},{wtf:g},{tags},{';'.join(map(str, positions))}"
-                for doc_id, tf, wtf, tags, positions in index[term]
-            )
-            f.write(f"{term}\t{encoded}\n")
+            f.write(term + "\t")
+            for n, (doc_id, tf, wtf, tags, positions) in enumerate(index[term]):
+                if n:
+                    f.write("|")
+                f.write(f"{doc_id},{tf},{wtf:g},{tags},")
+                for start in range(0, len(positions), 4096):
+                    if start:
+                        f.write(";")
+                    f.write(";".join(map(str, positions[start:start + 4096])))
+            f.write("\n")
     print(f"  flushed {len(index)} terms -> {path.name}")
     return path
 
