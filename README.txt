@@ -51,18 +51,6 @@ The Milestone 1 report was made before duplicate removal, so it lists 55,393
 documents and 630,246.2 KB.
 
 
-MILESTONE 3 VERIFICATION (NOVEMBER 19, 2026)
--------------------------------------------
-
-Full corpus: 55,393 files, 40,846 retained documents, 1,065,726 terms.
-All 24 evaluation queries passed the 300 ms limit across 120 searches,
-including a fresh-process first search for each query. Worst: 104.5 ms.
-Peak indexing/search RSS: 461.8/117.4 MiB; retrieval files: 468.7 MiB.
-The full posting/position audit and 30 automated tests passed. See TEST.txt
-for methodology, before/after observations, measurements and limitations.
-Engine startup is separate from query latency; the live demo remains required.
-
-
 SETUP
 -----
 
@@ -151,10 +139,12 @@ HOW THE INDEX WORKS
 
 1. Parse. Each corpus JSON file is read, and its HTML is parsed with
    BeautifulSoup and lxml. Pages above one million characters use Python's
-   standard-library HTML parser events instead of retaining a DOM. Large
-   plain-text pages remain complete. Broken HTML and XML pages are handled
-   without crashing. URL fragments are removed, and the page's links and their
-   anchor text are collected.
+   standard-library HTML parser events. For large corpus records, the JSON
+   reader decodes the content field into a temporary file in blocks of
+   65,536 characters. The HTML parser reads that file in blocks. The temporary
+   file closes automatically after the page is processed. Large plain-text
+   pages are hashed and tokenized line by line. The parser handles broken HTML
+   and XML, removes URL fragments, and collects each page's links and anchor text.
 
 2. Tokenize. Text is split into ASCII alphanumeric sequences, lowercased, and
    Porter-stemmed with NLTK. Stop words are kept.
@@ -177,12 +167,12 @@ HOW THE INDEX WORKS
 5. Flush partial indexes. Flush at 1,000 documents, 100,000 postings, or
    500,000 token positions, whichever comes first. A single oversized page
    can exceed a threshold. One worker is the default to limit memory;
-   multiple workers use a bounded queue that preserves document order.
+   multiple workers use a bounded queue that preserves document order. The
+   indexer sorts entries within each directory as it walks the corpus.
    With the default worker, flush before files over 1 MB and release the
    previous page before reading the next. Positions use packed integer arrays;
    tokenization and fingerprinting avoid retaining a separate token list.
-   Exact-text hashes are computed in chunks, and page text is released before
-   fingerprinting. Word caches are bounded at 20,000 entries each.
+   Both word caches hold at most 20,000 entries.
 
 6. Anchor text and links. After the main pass, each link is matched to the
    page it points to (a link to a skipped duplicate counts for the copy that
@@ -192,7 +182,8 @@ HOW THE INDEX WORKS
 7. Merge. A k-way merge combines the partials into one final index. Each
    term's full postings list is available during the merge, so anchor
    postings are folded in and document frequency, idf, and tf-idf are
-   computed then.
+   computed then. Positions are read directly from offsets in each partial
+   line and written to positions.bin.
 
 
 HOW SEARCH WORKS

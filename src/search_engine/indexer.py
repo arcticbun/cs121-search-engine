@@ -43,11 +43,14 @@ import gc
 import heapq
 import json
 import math
+import os
 import re
 import shutil
 import sys
 import time
 from collections import defaultdict, deque
+from contextlib import ExitStack
+from itertools import chain
 from array import array
 from multiprocessing import Pool
 from pathlib import Path
@@ -67,7 +70,7 @@ from .config import (
     NEAR_DUPLICATE_BITS,
 )
 from .pagerank import pagerank, scale_ranks
-from .parser import parse_document, url_key
+from .parser import ParsedDoc, PlainTextRecord, open_document, url_key
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
 from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE,
@@ -122,17 +125,47 @@ def process_document(path: Path):
         links      unique (target url_key, stemmed anchor terms) pairs
         is_error   True if the page is an error page (see is_error_page)
     """
-    try:
-        doc = parse_document(path)
-    except Exception as e:  # corrupt JSON, bad encoding, etc. -- skip the page
-        print(f"[skip] {path}: {e}", file=sys.stderr)
-        return None
+    with ExitStack() as files:
+        try:
+            doc = files.enter_context(open_document(path))
+        except Exception as e:  # corrupt JSON, bad encoding, etc. -- skip the page
+            print(f"[skip] {path}: {e}", file=sys.stderr)
+            return None
+        return _process_parsed_document(doc)
 
+
+def _plain_hash(lines):
+    """Hash exactly text.strip(), including whitespace between nonempty lines."""
+    digest = hashlib.md5()
+    trimmed = digest.copy()
+    at_start = True
+    for line in lines:
+        if at_start:
+            line = line.lstrip()
+            if not line:
+                continue
+            at_start = False
+        content = line.rstrip()
+        if content:
+            digest.update(content.encode("utf-8", errors="replace"))
+            trimmed = digest.copy()
+        # Keep whitespace in the running hash in case more content follows.
+        digest.update(line[len(content):].encode("utf-8", errors="replace"))
+    return trimmed.hexdigest()
+
+
+def _process_parsed_document(doc):
+    if isinstance(doc, PlainTextRecord):
+        text_hash = _plain_hash(doc.lines())
+        terms = chain.from_iterable(iter_stems(line) for line in doc.lines())
+    else:
+        text_hash = _text_hash(doc.text)
+        terms = iter_stems(doc.text)
     postings: dict[str, list] = {}
 
     # Body text: every occurrence counts once and records its position.
     num_tokens = 0
-    for pos, term in enumerate(iter_stems(doc.text)):
+    for pos, term in enumerate(terms):
         num_tokens += 1
         p = postings.get(term)
         if p is None:
@@ -140,6 +173,10 @@ def process_document(path: Path):
         p[0] += 1
         p[1] += 1.0
         p[3].append(pos)
+
+    if isinstance(doc, PlainTextRecord):
+        # Only short pages need their body for the soft-404 phrase check.
+        doc = ParsedDoc(doc.url, doc.read_text() if num_tokens < ERROR_PAGE_MAX_TOKENS else "")
 
     # Important text: boost weighted_tf by the tag weight and set the tag bit.
     # (This text is also part of the body, so these are bonuses on top.)
@@ -161,13 +198,9 @@ def process_document(path: Path):
         if key and key != own_key and "\t" not in key and "\n" not in key:
             links.add((key, " ".join(tokenize_and_stem(anchor))))
 
-    text_hash = _text_hash(doc.text)
     title = doc.important.get("title", "")
     url = doc.url
     error = is_error_page(title, doc.text, num_tokens)
-    # Token counts and postings now contain everything fingerprinting needs.
-    # Do not retain a giant page's text while filling the per-word hash cache.
-    del doc
     return (url, title, num_tokens, postings, text_hash,
             compute_simhash_counts((term, p[0]) for term, p in postings.items() if p[0]),
             sorted(links), error)
@@ -176,6 +209,17 @@ def process_document(path: Path):
 # --------------------------------------------------------------------------- #
 # Build
 # --------------------------------------------------------------------------- #
+def _document_paths(directory):
+    """Visit files in sorted path-component order, retaining one directory at a time."""
+    for name in sorted(os.listdir(directory)):
+        path = directory / name
+        if path.is_dir():
+            if not path.is_symlink():
+                yield from _document_paths(path)
+        elif path.match("*.json"):
+            yield path
+
+
 def _bounded_documents(pool, paths, workers):
     """Keep at most two documents per worker in flight, in input order."""
     paths = iter(paths)
@@ -210,10 +254,11 @@ def build_index(
     workers = 1 if workers is None else workers
     if workers < 1 or docs_per_partial < 1:
         raise ValueError("workers and docs_per_partial must be positive")
-    paths = sorted(data_dir.rglob("*.json"))
-    if not paths:
+    num_files = sum(1 for _ in data_dir.rglob("*.json"))
+    if not num_files:
         raise SystemExit(f"No JSON files found under {data_dir}")
 
+    paths = _document_paths(data_dir)
     partial_dir = index_dir / PARTIAL_SUBDIR
     shutil.rmtree(partial_dir, ignore_errors=True)
     partial_dir.mkdir(parents=True, exist_ok=True)
@@ -221,7 +266,7 @@ def build_index(
     # A failed rebuild must not look like a complete, compatible index.
     (index_dir / FORMAT_FILE).unlink(missing_ok=True)
     start = time.perf_counter()
-    print(f"Indexing {len(paths)} files from {data_dir}")
+    print(f"Indexing {num_files} files from {data_dir}")
 
     index: dict[str, list] = defaultdict(list)   # in-memory partial index
     docs: list[dict] = []                         # doc_id -> metadata
@@ -263,7 +308,7 @@ def build_index(
                         gc.collect()
                     result = process_document(result)
                 if n % 1000 == 0:
-                    print(f"  {n}/{len(paths)} files  ({time.perf_counter() - start:.0f}s)")
+                    print(f"  {n}/{num_files} files  ({time.perf_counter() - start:.0f}s)")
                 if result is None:
                     continue
                 url, title, length, postings, text_hash, fingerprint, links, is_error = result
@@ -322,6 +367,8 @@ def build_index(
     print(f"Indexed {len(docs)} docs; skipped {error_pages} error pages and "
           f"duplicates: {duplicate_counts}")
 
+    # The final document can itself be large, even after its partial was flushed.
+    result = postings = positions = links = None
     # Fingerprints are no longer needed; release them before graph construction.
     del hash_to_doc, near_index, results
     print("Resolving links (anchor text + link graph)...")
@@ -356,7 +403,7 @@ def build_index(
 
     stats = _compute_stats(index_dir, len(docs), num_terms, num_page_partials)
     stats.update({
-        "num_files": len(paths),
+        "num_files": num_files,
         "duplicates_skipped": duplicate_counts,
         "error_pages_skipped": error_pages,
         "num_anchor_partial_indexes": len(anchor_paths),
@@ -453,8 +500,8 @@ def _read_partial(path: Path, partial_num: int):
     """Stream (term, partial_num, encoded_postings) lines from one partial index."""
     with open(path, encoding="utf-8") as f:
         for line in f:
-            term, postings = line.rstrip("\n").split("\t", 1)
-            yield term, partial_num, postings
+            # Keep one copy of the line, including the positional payload.
+            yield line[:line.index("\t")], partial_num, line
 
 
 def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
@@ -490,41 +537,47 @@ def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
     return [math.sqrt(s) for s in sq_sums], num_terms
 
 
-def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup, positions_out) -> None:
-    """Combine a term's postings and write binary records plus its lookup row."""
-    # Each row: [doc_id, tf, weighted_tf, tags, positions]
-    rows = [p.split(",", 4) for p in "|".join(page_chunks).split("|")] if page_chunks else []
+# Match headers and keep a span into the original line for the position list.
+# A single posting can contain millions of positions.
+_PARTIAL_POSTING = re.compile(r"(\d+),(\d+),([^,]+),(\d+),([^|\n]*)")
+_POSITION_NUMBER = re.compile(r"[0-9]+")
 
-    if anchor_chunks:
-        # Fold anchor counts into the page's own posting, or add an
-        # anchor-only posting if the term never appears on the page itself.
-        by_doc = {int(r[0]): r for r in rows}
-        for p in "|".join(anchor_chunks).split("|"):
-            doc_id, _, wtf, tags, _ = p.split(",", 4)
-            d = int(doc_id)
-            row = by_doc.get(d)
-            if row is None:
-                by_doc[d] = [doc_id, "0", wtf, tags, ""]
-            else:
-                row[2] = f"{float(row[2]) + float(wtf):g}"
-                row[3] = str(int(row[3]) | int(tags))
-        rows = [by_doc[d] for d in sorted(by_doc)]
+
+def _partial_records(lines):
+    for line in lines:
+        yield from _PARTIAL_POSTING.finditer(line, line.index("\t") + 1)
+
+
+def _write_term(out, term, page_chunks, anchor_chunks, num_docs, sq_sums, lookup, positions_out) -> None:
+    """Merge headers in document order and write positions from their original lines."""
+    rows = {int(m[1]): [int(m[2]), float(m[3]), int(m[4]), m]
+            for m in _partial_records(page_chunks)}
+    for m in _partial_records(anchor_chunks):
+        doc_id = int(m[1])
+        if doc_id in rows:
+            row = rows[doc_id]
+            row[1] = float(f"{row[1] + float(m[3]):g}")
+            row[2] |= int(m[4])
+        else:
+            rows[doc_id] = [0, float(m[3]), int(m[4]), None]
 
     df = len(rows)
     idf = math.log10(num_docs / df)
     lookup.write(f"{term}\t{out.tell()}\t{df}\t{idf:.12g}\n")
-    for doc_id, tf, wtf, tags, positions in rows:
-        weight = (1 + math.log10(float(wtf))) * idf
-        sq_sums[int(doc_id)] += weight * weight
+    # Page partials already arrive in doc-ID order. Anchor-only pages can
+    # introduce new IDs anywhere in that order.
+    for doc_id in sorted(rows) if anchor_chunks else rows:
+        tf, wtf, tags, match = rows[doc_id]
+        weight = (1 + math.log10(wtf)) * idf
+        sq_sums[doc_id] += weight * weight
         offset = positions_out.tell()
         count = 0
-        if positions:
-            # Stream values rather than duplicating a large term's entire list.
-            for position in re.finditer(r"[0-9]+", positions):
+        if match is not None:
+            start, end = match.span(5)
+            for position in _POSITION_NUMBER.finditer(match.string, start, end):
                 positions_out.write(POSITION.pack(int(position.group())))
                 count += 1
-        out.write(POSTING.pack(int(doc_id), int(tf), float(wtf), int(tags),
-                               weight, offset, count))
+        out.write(POSTING.pack(doc_id, tf, wtf, tags, weight, offset, count))
 
 
 # --------------------------------------------------------------------------- #

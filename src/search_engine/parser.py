@@ -1,10 +1,15 @@
 """HTML/JSON document parsing. Must tolerate broken or missing HTML."""
 import json
+import re
+import tempfile
 import warnings
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning, XMLParsedAsHTMLWarning
@@ -28,6 +33,92 @@ class ParsedDoc:
 def load_json(path: Path) -> dict:
     with open(path, encoding="utf-8", errors="replace") as f:
         return json.load(f)
+
+
+# Corpus records usually have a small metadata object surrounding one long
+# JSON string. Decode that field in blocks so escaped source and decoded HTML
+# never have to coexist in memory at full size.
+_BLOCK = 65536
+_CONTENT = re.compile(r'"content"\s*:\s*"')
+
+
+def _copy_content(source, block, dest):
+    """Copy a JSON string to dest and return its length, markup flag and suffix."""
+    length = 0
+    has_markup = False
+    while True:
+        # A synthetic closing quote lets the standard JSON scanner decode a
+        # block. A split escape needs at most six characters to finish.
+        for extra in range(7):
+            try:
+                value, end = json.decoder.scanstring(block + '"', 0)
+                break
+            except ValueError:
+                char = source.read(1) if extra < 6 else ""
+                if not char:
+                    raise
+                block += char
+        closed = end <= len(block)
+        carry = ""
+        if not closed and value and 0xD800 <= ord(value[-1]) <= 0xDBFF:
+            # Keep a possible surrogate pair together for the JSON scanner.
+            carry = block[-6:]
+            value = value[:-1]
+        dest.write(value)
+        length += len(value)
+        has_markup |= "<" in value
+        if closed:
+            return length, has_markup, block[end:] + source.read()
+        block = source.read(_BLOCK)
+        if not block:
+            raise ValueError("Unterminated JSON content string")
+        block = carry + block
+
+
+@dataclass
+class PlainTextRecord:
+    """Decoded plain text whose temporary file stays open during indexing."""
+    url: str
+    body: TextIO
+
+    def lines(self):
+        self.body.seek(0)
+        # An HTML character reference cannot span a newline.
+        return (unescape(line) for line in self.body)
+
+    def read_text(self):
+        self.body.seek(0)
+        return unescape(self.body.read()).strip()
+
+
+def _read_large_record(path, body):
+    """Stream the usual corpus layout. Other valid layouts use json.load."""
+    with path.open(encoding="utf-8", errors="replace") as source:
+        header = source.read(_BLOCK)
+        match = _CONTENT.search(header)
+        if match is None:
+            return None
+        prefix = header[:match.end() - 1]
+        try:
+            # Check that the match is a top-level field before consuming it.
+            metadata = json.loads(prefix + 'null}')
+        except ValueError:
+            return None
+        if metadata.get("content", False) is not None:
+            return None
+        length, markup, tail = _copy_content(source, header[match.end():], body)
+        # A later duplicate content key wins, as it does with json.load.
+        following = json.loads('{"":null' + tail)
+        if "content" in following:
+            return None
+        metadata.update(following)
+        url, _ = urldefrag(metadata.get("url", ""))
+        body.seek(0)
+        if length <= 1_000_000:
+            return _parse_small_document(url, body.read())
+        if not markup:
+            return PlainTextRecord(url, body)
+        return _parse_html_blocks(url, iter(lambda: body.read(_BLOCK), ""))
 
 
 def url_key(url: str) -> str:
@@ -66,11 +157,35 @@ def _extract_links(soup: BeautifulSoup, base_url: str) -> list[tuple[str, str]]:
 
 def parse_document(path: Path) -> ParsedDoc:
     """Read one corpus JSON file and extract body text, important-tag text, and links."""
+    with open_document(path) as doc:
+        if isinstance(doc, PlainTextRecord):
+            return ParsedDoc(doc.url, doc.read_text())
+        return doc
+
+
+@contextmanager
+def open_document(path):
+    """Keep the decoded file available until the caller finishes with a large page."""
+    path = Path(path)
+    if path.stat().st_size > 1_000_000:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8",
+                                    errors="surrogatepass", newline="\n") as body:
+            doc = _read_large_record(path, body)
+            if doc is not None:
+                yield doc
+                return
     raw = load_json(path)
     url, _ = urldefrag(raw.get("url", ""))      # drop #fragment per spec
     content = raw.get("content", "")
     if len(content) > 1_000_000:
-        return _parse_large_document(url, content)
+        doc = _parse_large_document(url, content)
+    else:
+        doc = _parse_small_document(url, content)
+    del raw, content
+    yield doc
+
+
+def _parse_small_document(url, content):
     soup = BeautifulSoup(content, "lxml")
 
     for junk in soup(["script", "style", "noscript"]):
@@ -197,11 +312,14 @@ class _StreamingHTMLParser(HTMLParser):
 
 def _parse_large_document(url: str, content: str) -> ParsedDoc:
     if "<" not in content:
-        from html import unescape
         return ParsedDoc(url, unescape(content).strip())
+    return _parse_html_blocks(url, (content[i:i + _BLOCK] for i in range(0, len(content), _BLOCK)))
+
+
+def _parse_html_blocks(url, blocks):
     target = _TextTarget(url)
     parser = _StreamingHTMLParser(target)
-    for start in range(0, len(content), 65536):
-        parser.feed(content[start:start + 65536])
+    for block in blocks:
+        parser.feed(block)
     parser.close()
     return target.close()

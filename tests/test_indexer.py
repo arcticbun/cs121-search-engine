@@ -65,3 +65,31 @@ def test_docs_metadata(tmp_path):
     assert docs[0]["url"] == "http://a.com/1"         # fragment stripped
     assert docs[0]["title"] == "Machine Learning"
     assert all(d["norm"] > 0 for d in docs)
+
+
+def test_directory_walk_preserves_document_id_order(tmp_path):
+    from search_engine.indexer import _document_paths
+
+    for name in ("a-z.json", "a/z.json", "a/b/1.json", "a/b.json", "other.txt"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+    assert list(_document_paths(tmp_path)) == sorted(tmp_path.rglob("*.json"))
+
+
+def test_merge_keeps_positions_when_combining_anchor_partials(tmp_path):
+    from search_engine.indexer import merge_partials
+
+    lines = ["word\t1,3,3,0,0;1;7\n", "word\t0,0,1.5,64,|1,0,3,64,\n",
+             "word\t0,0,1.5,64,|2,0,1.5,64,\n"]
+    partials = []
+    for i, line in enumerate(lines):
+        path = tmp_path / f"partial_{i}.txt"
+        path.write_text(line)
+        partials.append(path)
+    merge_partials(partials, tmp_path, 4, first_anchor_partial=1)
+    _, rows = _postings(tmp_path, "word")
+    assert [(int(d), int(tf), float(wtf), int(tags), positions)
+            for d, tf, wtf, tags, _, positions in rows] == [
+        (0, 0, 3.0, 64, ""), (1, 3, 6.0, 64, "0;1;7"), (2, 0, 1.5, 64, ""),
+    ]
