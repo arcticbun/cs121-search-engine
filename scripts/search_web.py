@@ -1,5 +1,7 @@
 """Serve the existing search index in a browser on the local machine."""
 import argparse
+import json
+import os
 import sys
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -10,22 +12,49 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from search_engine.config import INDEX_DIR
+from search_engine.config import DATA_DIR, INDEX_DIR
 from search_engine.search import SearchEngine
+from search_engine.storage import SOURCES_FILE
+from search_engine.summaries import summarize_page
 
 
 class SearchPage(BaseHTTPRequestHandler):
+    def origin(self):
+        host = self.headers.get("Host")
+        port = self.server.server_port
+        if host in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+            return f"http://{host}"
+        return None
+
     def do_GET(self):
         request = urlsplit(self.path)
         if request.path != "/":
             self.send_error(404)
             return
         params = parse_qs(request.query, keep_blank_values=True)
+        self.send_page(params)
+
+    def do_POST(self):
+        if self.path != "/summarize":
+            self.send_error(404)
+            return
+        origin = self.origin()
+        if not origin or self.headers.get("Origin") != origin:
+            self.send_error(403)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 32_768:
+                raise ValueError("Invalid request size")
+            params = parse_qs(self.rfile.read(size).decode("utf-8"), keep_blank_values=True)
+        except ValueError:
+            self.send_error(400)
+            return
+        self.send_page(params, params.get("url", [""])[0])
+
+    def send_page(self, params, summary_url=None):
         query = params.get("q", [""])[0].strip()
         partial = params.get("partial") == ["1"]
-        self.send_page(query, partial)
-
-    def send_page(self, query, partial):
         status = ""
         results_html = []
         if query:
@@ -40,11 +69,12 @@ class SearchPage(BaseHTTPRequestHandler):
             else:
                 status += "No results."
             for result in response.results:
-                results_html.append(self.result_html(result))
+                summary = self.get_summary(result.url) if summary_url == result.url else ""
+                results_html.append(self.result_html(result, query, partial, summary))
         body = self.server.template.substitute(
             query=escape(query), partial="checked" if partial else "",
             status=escape(status), results="".join(results_html),
-        ).encode("utf-8")
+        ).encode("utf-8", errors="replace")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -55,17 +85,38 @@ class SearchPage(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def result_html(self, result):
+    def get_summary(self, url):
+        source = self.server.sources.get(url)
+        if source is None:
+            return "Summary unavailable. Check the corpus path and API configuration."
+        try:
+            return summarize_page(self.server.data_dir, source, self.server.api_key, self.server.model)
+        except (OSError, ValueError, KeyError, TypeError):
+            return "Summary unavailable. Check the corpus path and API configuration."
+
+    def result_html(self, result, query, partial, summary):
         url = escape(result.url)
         title = escape(result.title or result.url)
         if result.url.startswith(("http://", "https://")):
             title = f'<a href="{url}" rel="noreferrer">{title}</a>'
-        return f'<li><h2>{title}</h2><p class="url">{url}</p></li>'
+        summary_html = ""
+        if summary:
+            summary_html = f'<p class="summary" role="status">{escape(summary)}</p>'
+        elif result.url in self.server.sources:
+            partial_field = '<input type="hidden" name="partial" value="1">' if partial else ""
+            summary_html = (
+                '<form class="summary" method="post" action="/summarize">'
+                f'<input type="hidden" name="q" value="{escape(query)}">'
+                f'<input type="hidden" name="url" value="{url}">{partial_field}'
+                '<button type="submit">Summarize page excerpt</button></form>'
+            )
+        return f'<li><h2>{title}</h2><p class="url">{url}</p>{summary_html}</li>'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index-dir", type=Path, default=INDEX_DIR)
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
@@ -73,6 +124,17 @@ def main():
         with SearchEngine(args.index_dir) as engine, HTTPServer(("127.0.0.1", args.port), SearchPage) as server:
             server.engine = engine
             server.template = template
+            server.data_dir = args.data_dir
+            server.api_key = os.environ.get("OPENAI_API_KEY")
+            server.model = os.environ.get("OPENAI_SUMMARY_MODEL") or "gpt-4.1-mini"
+            source_file = args.index_dir / SOURCES_FILE
+            server.sources = {}
+            if server.api_key and source_file.is_file():
+                with source_file.open(encoding="utf-8") as sources:
+                    server.sources = {
+                        doc["url"]: json.loads(line)
+                        for doc, line in zip(engine.docs, sources, strict=True)
+                    }
             print(f"Search: http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 server.serve_forever()

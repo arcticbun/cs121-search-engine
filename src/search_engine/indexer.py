@@ -49,7 +49,7 @@ import shutil
 import sys
 import time
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from itertools import chain
 from array import array
 from multiprocessing import Pool
@@ -73,7 +73,7 @@ from .pagerank import pagerank, scale_ranks
 from .parser import ParsedDoc, PlainTextRecord, open_document, url_key
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
-from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE,
+from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE, SOURCES_FILE,
                       FORMAT_FILE, FORMAT_VERSION, POSTING, POSITION)
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
@@ -228,12 +228,13 @@ def _bounded_documents(pool, paths, workers):
         path = next(paths, None)
         if path is None:
             break
-        pending.append(pool.apply_async(process_document, (path,)))
+        pending.append((path, pool.apply_async(process_document, (path,))))
     while pending:
-        yield pending.popleft().get()
+        path, result = pending.popleft()
+        yield path, result.get()
         path = next(paths, None)
         if path is not None:
-            pending.append(pool.apply_async(process_document, (path,)))
+            pending.append((path, pool.apply_async(process_document, (path,))))
 
 
 def build_index(
@@ -243,6 +244,8 @@ def build_index(
     workers: int | None = None,
     keep_partials: bool = False,
     near_duplicate_bits: int = NEAR_DUPLICATE_BITS,
+    *,
+    with_sources: bool = False,
 ) -> dict:
     """Build the full index from `data_dir` into `index_dir`. Returns the stats dict.
 
@@ -282,8 +285,9 @@ def build_index(
     duplicate_counts = {"url": 0, "exact": 0, "near": 0}
     error_pages = 0
 
+    sources_path = partial_dir / SOURCES_FILE
     if workers == 1:
-        results = iter(paths)
+        results = ((path, None) for path in paths)
         pool = None
     else:
         pool = Pool(workers)
@@ -292,21 +296,22 @@ def build_index(
     links_path = partial_dir / LINKS_FILE
     try:
         with open(links_path, "w", encoding="utf-8") as links_out, \
-             open(index_dir / SKIPPED_FILE, "w", encoding="utf-8") as skip_out:
+             open(index_dir / SKIPPED_FILE, "w", encoding="utf-8") as skip_out, \
+             (sources_path.open("w", encoding="utf-8") if with_sources else nullcontext()) as sources:
             skip_out.write("skipped_url\treason\tkept_url\n")
-            for n, result in enumerate(results, 1):
+            for n, (path, result) in enumerate(results, 1):
                 if pool is None:
                     # Release the previous page before parsing the next. Large
                     # JSON/HTML documents must not overlap a buffered partial.
                     postings = links = positions = None
-                    if result.stat().st_size > 1_000_000:
+                    if path.stat().st_size > 1_000_000:
                         if index:
                             partial_paths.append(flush_partial(index, partial_dir, len(partial_paths)))
                             index.clear()
                             docs_in_memory = 0
                             partial_postings = partial_positions = 0
                         gc.collect()
-                    result = process_document(result)
+                    result = process_document(path)
                 if n % 1000 == 0:
                     print(f"  {n}/{num_files} files  ({time.perf_counter() - start:.0f}s)")
                 if result is None:
@@ -334,6 +339,8 @@ def build_index(
 
                 doc_id = len(docs)
                 docs.append({"url": url, "title": title, "length": length})
+                if sources is not None:
+                    sources.write(json.dumps(path.relative_to(data_dir).as_posix()) + "\n")
                 key_to_doc[key] = doc_id
                 hash_to_doc[text_hash] = doc_id
                 if near_index is not None and length > 0:
@@ -390,6 +397,11 @@ def build_index(
         doc["pr"] = round(pr, 6)
     with open(index_dir / DOCS_FILE, "w", encoding="utf-8") as f:
         json.dump(docs, f)
+
+    if with_sources:
+        sources_path.replace(index_dir / SOURCES_FILE)
+    else:
+        (index_dir / SOURCES_FILE).unlink(missing_ok=True)
 
     if not keep_partials:
         shutil.rmtree(partial_dir, ignore_errors=True)

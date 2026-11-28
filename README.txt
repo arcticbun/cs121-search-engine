@@ -119,6 +119,12 @@ To search in a browser, run:
 Open http://127.0.0.1:8000 and enter a query. The page shows the top five
 results and query time, with a checkbox to allow partial matches.
 
+For short AI summaries, build the index with --summaries and set
+OPENAI_API_KEY in the web server's environment. If you built with a custom
+corpus or index directory, pass the same --data-dir and --index-dir to the
+web server. Select "Summarize page excerpt" under a result to send its
+excerpt to OpenAI. OPENAI_SUMMARY_MODEL can override the default gpt-4.1-mini.
+
 
 HOW TO RUN THE TESTS
 --------------------
