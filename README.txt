@@ -112,6 +112,13 @@ Then type a query at the "query>" prompt and press Enter, for example:
 Each result shows the URL, the page title, and the query time. Press Ctrl-D
 to quit.
 
+To search in a browser, run:
+
+  python scripts/search_web.py
+
+Open http://127.0.0.1:8000 and enter a query. The page shows the top five
+results and query time, with a checkbox to allow partial matches.
+
 
 HOW TO RUN THE TESTS
 --------------------

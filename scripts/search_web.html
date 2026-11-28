@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ICS Search</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 100%/1.5 "Instrument Sans", system-ui, sans-serif;
+      background: #f4f7fa;
+      color: #16243d;
+    }
+    body { margin: 0; }
+    header { background: #132845; color: #fff; }
+    .wrap { width: min(100% - 2rem, 48rem); margin-inline: auto; }
+    header .wrap { padding-block: 2rem; }
+    h1 { font-size: clamp(1.9rem, 4vw, 2.75rem); letter-spacing: -0.04em; margin: 0 0 0.75rem; }
+    label { display: block; }
+    .search { display: flex; gap: 0.55rem; margin-block: 0.3rem 0.7rem; }
+    input, button { font: inherit; }
+    input[type="search"] {
+      flex: 1; min-width: 0; border: 1px solid #c4d0de; border-radius: 0.45rem;
+      padding: 0.75rem; background: #fff; color: #16243d;
+    }
+    input[type="checkbox"] { accent-color: #f8cd75; }
+    button {
+      padding: 0.6rem 1rem; border: 1px solid transparent; border-radius: 0.45rem;
+      background: #f8cd75; color: #192b47; font-weight: 650; cursor: pointer;
+    }
+    :focus-visible { outline: 3px solid #1e80db; outline-offset: 3px; }
+    main { padding-block: 1rem 2rem; }
+    #status { margin: 0 0 0.8rem; color: #405571; }
+    #status:empty { display: none; }
+    ol { display: grid; gap: 0.75rem; margin: 0; padding: 0; list-style: none; }
+    li {
+      background: #fff; border: 1px solid #d5e0eb; border-radius: 0.65rem;
+      padding: 0.95rem 1rem; overflow-wrap: anywhere;
+    }
+    h2 { margin: 0; font-size: 1.1rem; font-weight: 700; }
+    a { color: #174789; text-decoration-thickness: 1px; text-underline-offset: 0.16em; }
+    .url { margin: 0.25rem 0 0; color: #485e75; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <h1>ICS Search</h1>
+      <form action="/" method="get">
+        <label for="q">Search the UCI ICS web corpus</label>
+        <div class="search">
+          <input id="q" type="search" name="q" value="$query" required>
+          <button type="submit">Search</button>
+        </div>
+        <label><input type="checkbox" name="partial" value="1" $partial> Allow partial matches</label>
+      </form>
+    </div>
+  </header>
+  <main class="wrap">
+    <p id="status" role="status">$status</p>
+    <ol aria-label="Search results">$results</ol>
+  </main>
+</body>
+</html>
