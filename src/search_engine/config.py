@@ -71,6 +71,7 @@ PROXIMITY_WEIGHT = 0.2
 # Keep popularity secondary to topical relevance after pivoted normalization;
 # otherwise generic, highly linked homepages dominate broad subject queries.
 PAGERANK_WEIGHT = 0.05
+HITS_WEIGHT = 0.03
 
 # Pivot the document-vector normalization around the corpus average. A positive
 # intercept prevents a tiny page from winning solely through a near-zero norm.

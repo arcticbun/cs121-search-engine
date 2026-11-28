@@ -15,6 +15,7 @@ POSITIONS_FILE = "positions.bin"
 LOOKUP_FILE = "lookup.tsv"
 DOCS_FILE = "docs.json"
 SOURCES_FILE = "sources.jsonl"
+HITS_FILE = "hits.json"
 FORMAT_FILE = "format.json"
 FORMAT_VERSION = 2
 POSTING = Struct("<IIfIfQI")

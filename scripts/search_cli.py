@@ -20,10 +20,14 @@ if __name__ == "__main__":
     ap.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     ap.add_argument("--partial", action="store_true",
                     help="show labeled partial matches only when AND finds nothing")
+    ap.add_argument("--hits", action="store_true", help="use HITS scores in ranking")
     args = ap.parse_args()
 
     start = time.perf_counter()
-    engine = SearchEngine(args.index_dir)
+    try:
+        engine = SearchEngine(args.index_dir, use_hits=args.hits)
+    except (OSError, ValueError) as exc:
+        ap.exit(1, f"{exc}\n")
     print(f"Loaded index metadata for {len(engine.docs):,} pages in "
           f"{time.perf_counter() - start:.2f} s. Ctrl-D to quit.")
 

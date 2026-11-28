@@ -69,11 +69,11 @@ from .config import (
     INDEX_DIR,
     NEAR_DUPLICATE_BITS,
 )
-from .pagerank import pagerank, scale_ranks
+from .pagerank import hits, pagerank, scale_ranks
 from .parser import ParsedDoc, PlainTextRecord, open_document, url_key
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
-from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE, SOURCES_FILE,
+from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE, SOURCES_FILE, HITS_FILE,
                       FORMAT_FILE, FORMAT_VERSION, POSTING, POSITION)
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
@@ -246,6 +246,7 @@ def build_index(
     near_duplicate_bits: int = NEAR_DUPLICATE_BITS,
     *,
     with_sources: bool = False,
+    with_hits: bool = False,
 ) -> dict:
     """Build the full index from `data_dir` into `index_dir`. Returns the stats dict.
 
@@ -385,6 +386,15 @@ def build_index(
 
     print(f"Running PageRank on {len(docs)} pages / {num_edges} links...")
     ranks, pr_iterations = pagerank(out_links)
+    hits_path = index_dir / HITS_FILE
+    if with_hits:
+        print("Running HITS on the corpus link graph...")
+        hubs, authorities = hits(out_links)
+        with hits_path.open("w", encoding="utf-8") as f:
+            json.dump(list(zip(scale_ranks(hubs), scale_ranks(authorities))), f)
+        del hubs, authorities
+    else:
+        hits_path.unlink(missing_ok=True)
     del out_links
     scaled = scale_ranks(ranks)
 

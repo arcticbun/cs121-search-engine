@@ -1,4 +1,4 @@
-"""PageRank over the corpus link graph, computed once at index time."""
+"""Link scores over the corpus graph, computed once at index time."""
 from __future__ import annotations
 
 import math
@@ -61,3 +61,31 @@ def scale_ranks(ranks: list[float]) -> list[float]:
     logged = [math.log(1.0 + r * n) for r in ranks]
     top = max(logged) or 1.0
     return [x / top for x in logged]
+
+
+def hits(out_links: list[list[int]], tolerance: float = 1e-8,
+         max_iterations: int = 100) -> tuple[list[float], list[float]]:
+    """Return hub and authority vectors using Kleinberg's HITS iteration."""
+    count = len(out_links)
+    if count == 0:
+        return [], []
+
+    def normalize(scores):
+        norm = math.sqrt(sum(score * score for score in scores)) or 1.0
+        return [score / norm for score in scores]
+
+    hubs = authorities = [1.0 / math.sqrt(count)] * count
+    for _ in range(max_iterations):
+        incoming = [0.0] * count
+        for doc_id, targets in enumerate(out_links):
+            for target in targets:
+                incoming[target] += hubs[doc_id]
+        new_authorities = normalize(incoming)
+        new_hubs = normalize([sum(new_authorities[target] for target in targets)
+                              for targets in out_links])
+        change = (sum(abs(a - b) for a, b in zip(authorities, new_authorities))
+                  + sum(abs(a - b) for a, b in zip(hubs, new_hubs)))
+        hubs, authorities = new_hubs, new_authorities
+        if change < tolerance:
+            break
+    return hubs, authorities

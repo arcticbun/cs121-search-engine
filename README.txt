@@ -125,6 +125,10 @@ corpus or index directory, pass the same --data-dir and --index-dir to the
 web server. Select "Summarize page excerpt" under a result to send its
 excerpt to OpenAI. OPENAI_SUMMARY_MODEL can override the default gpt-4.1-mini.
 
+To include HITS in ranking, build with --hits and pass --hits to either
+search interface. The indexer computes hub and authority scores over the
+same link graph as PageRank. HITS gives extra weight to authority scores.
+
 
 HOW TO RUN THE TESTS
 --------------------

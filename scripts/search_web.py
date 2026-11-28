@@ -117,11 +117,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--hits", action="store_true", help="use HITS scores in ranking")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
     try:
-        with SearchEngine(args.index_dir) as engine, HTTPServer(("127.0.0.1", args.port), SearchPage) as server:
+        with SearchEngine(args.index_dir, use_hits=args.hits) as engine, \
+             HTTPServer(("127.0.0.1", args.port), SearchPage) as server:
             server.engine = engine
             server.template = template
             server.data_dir = args.data_dir

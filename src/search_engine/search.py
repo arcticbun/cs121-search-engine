@@ -19,9 +19,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .config import (INDEX_DIR, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
+from .config import (INDEX_DIR, HITS_WEIGHT, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
                      RERANK_DEPTH, NORM_SLOPE, REVISION_PENALTY, DIRECTORY_PENALTY)
-from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE,
+from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE, HITS_FILE,
                       FORMAT_VERSION, POSTING, POSITION, DiskLookup)
 from .tokenizer import tokenize_and_stem
 
@@ -55,7 +55,7 @@ def _quality_factor(url: str, title: str) -> float:
 
 
 class SearchEngine:
-    def __init__(self, index_dir: Path = INDEX_DIR):
+    def __init__(self, index_dir: Path = INDEX_DIR, *, use_hits: bool = False):
         index_dir = Path(index_dir)
         try:
             metadata = json.loads((index_dir / FORMAT_FILE).read_text(encoding="utf-8"))
@@ -69,6 +69,15 @@ class SearchEngine:
             stack.callback(self.lookup.close)
             with open(index_dir / DOCS_FILE, encoding="utf-8") as f:
                 self.docs = json.load(f)
+            self.hits = None
+            if use_hits:
+                try:
+                    with open(index_dir / HITS_FILE, encoding="utf-8") as f:
+                        self.hits = json.load(f)
+                except FileNotFoundError as exc:
+                    raise ValueError("HITS scores are missing. Rebuild with --hits.") from exc
+                if len(self.hits) != len(self.docs):
+                    raise ValueError("HITS scores do not match the index. Rebuild with --hits.")
             self.index_file = stack.enter_context(open(index_dir / INDEX_FILE, "rb"))
             self.positions_file = stack.enter_context(open(index_dir / POSITIONS_FILE, "rb"))
             self._resources = stack.pop_all()
@@ -153,7 +162,11 @@ class SearchEngine:
             lexical = dot / (denominator * query_norm)
             # Apply quality and popularity before shortlisting as well as after
             # positional scoring, so penalties actually affect the candidate pool.
-            scores[d] = (lexical + PAGERANK_WEIGHT * doc.get("pr", 0.0)) * doc["quality"]
+            score = lexical + PAGERANK_WEIGHT * doc.get("pr", 0.0)
+            if self.hits is not None:
+                hub, authority = self.hits[d]
+                score += HITS_WEIGHT * (0.2 * hub + 0.8 * authority)
+            scores[d] = score * doc["quality"]
         top = heapq.nlargest(max(k, RERANK_DEPTH), scores, key=lambda d: (scores[d], -d))
         results = []
         for d in top:
