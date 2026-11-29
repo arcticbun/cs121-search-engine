@@ -17,10 +17,10 @@ from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 from .config import (INDEX_DIR, HITS_WEIGHT, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
                      RERANK_DEPTH, NORM_SLOPE, REVISION_PENALTY, DIRECTORY_PENALTY)
+from .quality import is_revision_url
 from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE, HITS_FILE,
                       NGRAM_DOC_ID, NGRAM_INDEX_FILE, NGRAM_LOOKUP_FILE,
                       FORMAT_VERSION, POSTING, POSITION, DiskLookup)
@@ -42,13 +42,8 @@ class SearchResponse:
 
 def _quality_factor(url: str, title: str) -> float:
     """Demote archived revisions and directory listings without deleting them."""
-    parsed = urlsplit(url)
-    params = parse_qs(parsed.query)
     factor = 1.0
-    wiki_revision = "/wiki/" in parsed.path and bool(params.get("version"))
-    actions = params.get("do", []) + params.get("action", [])
-    if params.get("rev") or wiki_revision or any(
-            action in {"edit", "revisions", "diff", "history"} for action in actions):
+    if is_revision_url(url):
         factor *= REVISION_PENALTY
     if re.match(r"^index of(?:\s+/|$)", title.strip(), re.IGNORECASE):
         factor *= DIRECTORY_PENALTY

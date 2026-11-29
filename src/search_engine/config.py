@@ -14,6 +14,10 @@ DOCS_PER_PARTIAL = 1_000
 MAX_PARTIAL_POSTINGS = 100_000
 MAX_PARTIAL_POSITIONS = 500_000
 
+# Most partial indexes opened at once by each merge step. A full build writes
+# over 300, more than the 256 open files macOS allows a process by default.
+MERGE_FAN_IN = 32
+
 # Extra weight given to terms appearing in important HTML tags.
 IMPORTANT_TAGS = {
     "title": 3.0,

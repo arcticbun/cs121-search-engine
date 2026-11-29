@@ -7,6 +7,8 @@ Pipeline (developer-track constraints):
   2. Skip error pages ("soft 404s": pages that only say the page doesn't
      exist) and duplicates: a page whose URL, exact text, or SimHash (within
      NEAR_DUPLICATE_BITS bits) matches a page already indexed is not indexed.
+     A current page is never dropped as a near-duplicate of an old revision,
+     and an exact duplicate with a current URL replaces a kept revision URL.
      Kept pages get sequential integer doc IDs. Every skipped page is logged
      in skipped.tsv.
   3. Add each kept page's postings to an in-memory dict, and write its links
@@ -54,6 +56,7 @@ from itertools import chain
 from array import array
 from multiprocessing import Pool
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .config import (
     ANCHOR_POSTINGS_PER_PARTIAL,
@@ -62,6 +65,7 @@ from .config import (
     DOCS_PER_PARTIAL,
     MAX_PARTIAL_POSTINGS,
     MAX_PARTIAL_POSITIONS,
+    MERGE_FAN_IN,
     ERROR_PAGE_MAX_TOKENS,
     ERROR_TEXT_PATTERN,
     ERROR_TITLE_PATTERN,
@@ -72,6 +76,7 @@ from .config import (
 from .ngrams import build_ngram_index
 from .pagerank import hits, pagerank, scale_ranks
 from .parser import ParsedDoc, PlainTextRecord, open_document, url_key
+from .quality import is_revision_url
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
 from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE, SOURCES_FILE, HITS_FILE,
@@ -346,10 +351,22 @@ def build_index(
                 if kept is None:
                     kept, kind = hash_to_doc.get(text_hash), "exact"
                 if kept is None and near_index is not None and length > 0:
-                    kept, kind = near_index.find(fingerprint), "near"
+                    # Old revisions are demoted in ranking, so one must not
+                    # stand in for a current page with slightly different text.
+                    accept = None if is_revision_url(url) else (
+                        lambda d: not is_revision_url(docs[d]["url"]))
+                    kept, kind = near_index.find(fingerprint, accept), "near"
                 if kept is not None:
                     duplicate_counts[kind] += 1
                     key_to_doc.setdefault(key, kept)
+                    # The text is identical, so show the current page's URL
+                    # rather than an old revision's. (All empty pages share
+                    # one hash, so they say nothing about being the same page.)
+                    kept_url = docs[kept]["url"]
+                    if (kind == "exact" and length > 0
+                            and is_revision_url(kept_url) and not is_revision_url(url)):
+                        docs[kept]["url"] = url
+                        url = kept_url      # the revision URL is the one dropped
                     skip_out.write(f"{url}\t{kind}_duplicate\t{docs[kept]['url']}\n")
                     continue
 
@@ -548,9 +565,37 @@ def _read_partial(path: Path, partial_num: int):
             yield line[:line.index("\t")], partial_num, line
 
 
+def _reduce_partials(paths: list[Path], work_dir: Path, prefix: str) -> list[Path]:
+    """Merge batches of partials until at most MERGE_FAN_IN files remain.
+
+    A term found in several partials of a batch gets several consecutive lines
+    in the merged file, in the original partial order. Lines are copied, never
+    joined, so this adds no memory and the final index is unchanged.
+    """
+    originals = set(paths)
+    generation = 0
+    while len(paths) > MERGE_FAN_IN:
+        merged = []
+        for start in range(0, len(paths), MERGE_FAN_IN):
+            batch = paths[start:start + MERGE_FAN_IN]
+            path = work_dir / f"{prefix}_{generation}_{start}.txt"
+            with open(path, "w", encoding="utf-8") as out:
+                for _, _, line in heapq.merge(*(_read_partial(p, i) for i, p in enumerate(batch))):
+                    out.write(line)
+            for p in batch:
+                if p not in originals:      # the caller owns the original partials
+                    p.unlink()
+            merged.append(path)
+        paths = merged
+        generation += 1
+    return paths
+
+
 def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
                    first_anchor_partial: int | None = None):
-    """K-way merge of sorted partial indexes into the final index.
+    """K-way merge of sorted partial indexes into the final index, in batches.
+
+    Batching bounds the number of open files; see _reduce_partials.
 
     Partials numbered >= first_anchor_partial hold anchor-text postings.
     Only one line per partial is held in memory at a time (plus the current
@@ -559,6 +604,15 @@ def merge_partials(partial_paths: list[Path], index_dir: Path, num_docs: int,
     """
     if first_anchor_partial is None:
         first_anchor_partial = len(partial_paths)
+    with TemporaryDirectory(dir=index_dir) as work:
+        work_dir = Path(work)
+        pages = _reduce_partials(list(partial_paths[:first_anchor_partial]), work_dir, "page")
+        anchors = _reduce_partials(list(partial_paths[first_anchor_partial:]), work_dir, "anchor")
+        return _merge_to_index(pages + anchors, index_dir, num_docs, len(pages))
+
+
+def _merge_to_index(partial_paths, index_dir, num_docs, first_anchor_partial):
+    """Final merge step: write index.bin, positions.bin and lookup.tsv."""
     streams = [_read_partial(p, i) for i, p in enumerate(partial_paths)]
     sq_sums = [0.0] * num_docs
     num_terms = 0

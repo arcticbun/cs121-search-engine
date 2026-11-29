@@ -94,11 +94,16 @@ class NearDuplicateIndex:
         # One table per band: band value -> [(fingerprint, doc_id), ...]
         self.tables: list[dict[int, list[tuple[int, int]]]] = [{} for _ in self.bands]
 
-    def find(self, fingerprint: int) -> int | None:
-        """Return the doc_id of a stored near-duplicate, or None."""
+    def find(self, fingerprint: int, accept=None) -> int | None:
+        """Return the doc_id of a stored near-duplicate, or None.
+
+        If accept is given, stored docs for which accept(doc_id) is false
+        are passed over and the search continues.
+        """
         for (shift, mask), table in zip(self.bands, self.tables):
             for other, doc_id in table.get((fingerprint >> shift) & mask, ()):
-                if hamming_distance(fingerprint, other) <= self.max_distance:
+                if (hamming_distance(fingerprint, other) <= self.max_distance
+                        and (accept is None or accept(doc_id))):
                     return doc_id
         return None
 

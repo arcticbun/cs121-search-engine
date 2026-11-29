@@ -6,10 +6,8 @@ from operator import itemgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .config import MAX_PARTIAL_POSTINGS
+from .config import MAX_PARTIAL_POSTINGS, MERGE_FAN_IN
 from .storage import NGRAM_DOC_ID, NGRAM_INDEX_FILE, NGRAM_LOOKUP_FILE
-
-MERGE_FAN_IN = 32
 
 
 def _grams(terms):
