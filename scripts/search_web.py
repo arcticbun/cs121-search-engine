@@ -4,10 +4,13 @@ import json
 import os
 import sys
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from string import Template
+from threading import Lock
 from time import perf_counter
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -18,7 +21,15 @@ from search_engine.storage import SOURCES_FILE
 from search_engine.summaries import summarize_page
 
 
+class SearchServer(ThreadingHTTPServer):
+    """One thread per connection, so an idle or slow one can't block the rest."""
+    request_queue_size = 64     # the default of 5 resets connections under a burst
+
+
 class SearchPage(BaseHTTPRequestHandler):
+    # Drop connections that go quiet, such as a browser's unused preconnect.
+    timeout = 10
+
     def origin(self):
         host = self.headers.get("Host")
         port = self.server.server_port
@@ -61,8 +72,11 @@ class SearchPage(BaseHTTPRequestHandler):
         if query:
             start = perf_counter()
             try:
-                response = self.server.engine.search_response(query, allow_partial=partial,
-                                                              exact_phrase=phrase)
+                # Searches share open index files, so only one may seek and read
+                # at a time. Summaries run outside the lock and don't block them.
+                with self.server.search_lock:
+                    response = self.server.engine.search_response(
+                        query, allow_partial=partial, exact_phrase=phrase)
             except ValueError as exc:
                 status = str(exc)
             else:
@@ -98,7 +112,13 @@ class SearchPage(BaseHTTPRequestHandler):
             return "Summary unavailable. Check the corpus path and API configuration."
         try:
             return summarize_page(self.server.data_dir, source, self.server.api_key, self.server.model)
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Say why in the server's terminal. Only the HTTP status is printed,
+            # because an API error body can echo part of the key.
+            reason = f"HTTP {exc.code} from OpenAI" if isinstance(exc, HTTPError) else str(exc)
+            if "Bearer" in reason:      # a malformed key is quoted in this error
+                reason = "OPENAI_API_KEY contains invalid characters"
+            print(f"Summary failed: {reason}", file=sys.stderr)
             return "Summary unavailable. Check the corpus path and API configuration."
 
     def result_html(self, result, query, partial, phrase, summary):
@@ -131,11 +151,12 @@ def main():
     template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
     try:
         with SearchEngine(args.index_dir, use_hits=args.hits, use_ngrams=True) as engine, \
-             HTTPServer(("127.0.0.1", args.port), SearchPage) as server:
+             SearchServer(("127.0.0.1", args.port), SearchPage) as server:
             server.engine = engine
+            server.search_lock = Lock()
             server.template = template
             server.data_dir = args.data_dir
-            server.api_key = os.environ.get("OPENAI_API_KEY")
+            server.api_key = os.environ.get("OPENAI_API_KEY", "").strip()
             server.model = os.environ.get("OPENAI_SUMMARY_MODEL") or "gpt-4.1-mini"
             source_file = args.index_dir / SOURCES_FILE
             server.sources = {}
@@ -145,6 +166,11 @@ def main():
                         doc["url"]: json.loads(line)
                         for doc, line in zip(engine.docs, sources, strict=True)
                     }
+                print(f"Summaries: on ({server.model})")
+            elif not server.api_key:
+                print("Summaries: off (OPENAI_API_KEY is not set)")
+            else:
+                print("Summaries: off (rebuild the index with --summaries)")
             print(f"Search: http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 server.serve_forever()
