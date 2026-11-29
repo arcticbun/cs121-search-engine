@@ -1,8 +1,13 @@
 """Check source alignment and the summary request without external calls."""
 import json
+import sys
 from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from search_engine import summaries
 from search_engine.indexer import build_index
@@ -43,3 +48,26 @@ def test_summary_uses_bounded_page_content(tmp_path, monkeypatch):
     assert summaries.summarize_page(tmp_path, "page.json", "test-key", "test-model") == "Example summary."
     with pytest.raises(ValueError, match="outside"):
         summaries.summarize_page(tmp_path, "../page.json", "test-key", "test-model")
+
+
+def test_local_summary_passes_visible_text_without_tracing(tmp_path, monkeypatch):
+    langchain = pytest.importorskip("langchain_ollama")
+    from langsmith import get_tracing_context
+
+    (tmp_path / "page.json").write_text(json.dumps({"content": "<p>Local page text.</p>"}))
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+
+    def fake_model(**settings):
+        assert settings["model"] == "gemma3:4b"
+        assert settings["base_url"] == "http://127.0.0.1:11434"
+
+        def invoke(messages):
+            assert messages[-1] == ("human", "Local page text.")
+            assert get_tracing_context()["enabled"] is False
+            return SimpleNamespace(content=" Local summary. ")
+
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(langchain, "ChatOllama", fake_model)
+    summarize = summaries.local_summarizer("gemma3:4b")
+    assert summarize(tmp_path, "page.json") == "Local summary."

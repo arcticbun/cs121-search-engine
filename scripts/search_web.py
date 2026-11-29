@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sys
+from functools import partial
 from html import escape
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from search_engine.config import DATA_DIR, INDEX_DIR
 from search_engine.search import SearchEngine
 from search_engine.storage import SOURCES_FILE
-from search_engine.summaries import summarize_page
+from search_engine.summaries import local_summarizer, summarize_page
 
 
 class SearchServer(ThreadingHTTPServer):
@@ -109,9 +110,9 @@ class SearchPage(BaseHTTPRequestHandler):
     def get_summary(self, url):
         source = self.server.sources.get(url)
         if source is None:
-            return "Summary unavailable. Check the corpus path and API configuration."
+            return "Summary unavailable for this result."
         try:
-            return summarize_page(self.server.data_dir, source, self.server.api_key, self.server.model)
+            return self.server.summarize(self.server.data_dir, source)
         except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
             # Say why in the server's terminal. Only the HTTP status is printed,
             # because an API error body can echo part of the key.
@@ -119,7 +120,7 @@ class SearchPage(BaseHTTPRequestHandler):
             if "Bearer" in reason:      # a malformed key is quoted in this error
                 reason = "OPENAI_API_KEY contains invalid characters"
             print(f"Summary failed: {reason}", file=sys.stderr)
-            return "Summary unavailable. Check the corpus path and API configuration."
+            return "Summary unavailable. Check the server terminal for details."
 
     def result_html(self, result, query, partial, phrase, summary):
         url = escape(result.url)
@@ -146,6 +147,7 @@ def main():
     parser.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
     parser.add_argument("--hits", action="store_true", help="use HITS scores in ranking")
+    parser.add_argument("--local-model", metavar="MODEL", help="use a local Ollama model for summaries")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
@@ -156,19 +158,24 @@ def main():
             server.search_lock = Lock()
             server.template = template
             server.data_dir = args.data_dir
-            server.api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-            server.model = os.environ.get("OPENAI_SUMMARY_MODEL") or "gpt-4.1-mini"
+            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+            model = args.local_model or os.environ.get("OPENAI_SUMMARY_MODEL") or "gpt-4.1-mini"
             source_file = args.index_dir / SOURCES_FILE
             server.sources = {}
-            if server.api_key and source_file.is_file():
+            if (args.local_model or api_key) and source_file.is_file():
+                if args.local_model:
+                    server.summarize = local_summarizer(model)
+                else:
+                    server.summarize = partial(summarize_page, api_key=api_key, model=model)
                 with source_file.open(encoding="utf-8") as sources:
                     server.sources = {
                         doc["url"]: json.loads(line)
                         for doc, line in zip(engine.docs, sources, strict=True)
                     }
-                print(f"Summaries: on ({server.model})")
-            elif not server.api_key:
-                print("Summaries: off (OPENAI_API_KEY is not set)")
+                backend = "Ollama" if args.local_model else "OpenAI"
+                print(f"Summaries: on ({backend}, {model})")
+            elif not args.local_model and not api_key:
+                print("Summaries: off (use --local-model or set OPENAI_API_KEY)")
             else:
                 print("Summaries: off (rebuild the index with --summaries)")
             print(f"Search: http://127.0.0.1:{server.server_port}", flush=True)

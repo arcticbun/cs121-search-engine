@@ -144,13 +144,22 @@ To search in a browser, run:
 Open http://127.0.0.1:8000 and enter a query. The page shows the top five
 results and query time, with a checkbox to allow partial matches.
 
-For short AI summaries, build the index with --summaries and set
-OPENAI_API_KEY in the web server's environment, never in a file in this
-project. The server prints at startup whether summaries are on, and prints
-the reason if one fails. If you built with a custom
-corpus or index directory, pass the same --data-dir and --index-dir to the
-web server. Select "Summarize page excerpt" under a result to send its
-excerpt to OpenAI. OPENAI_SUMMARY_MODEL can override the default gpt-4.1-mini.
+To enable summaries, build the index with --summaries. For local summaries,
+install Ollama and keep it running while using the web server. Pull Gemma
+and install the LangChain integration in the project environment:
+
+  ollama pull gemma3:4b
+  python -m pip install langchain-ollama
+  python scripts/search_web.py --local-model gemma3:4b
+
+For OpenAI summaries, set OPENAI_API_KEY in the server's environment and
+start search_web.py without --local-model. OPENAI_SUMMARY_MODEL can override
+the default gpt-4.1-mini. Keep the key out of the project files.
+
+Select "Summarize page excerpt" under a result. The server prints which
+backend is active and reports summary errors in the terminal. If you built
+with a custom corpus or index directory, pass the same --data-dir and
+--index-dir to the web server.
 
 To include HITS in ranking, build with --hits and pass --hits to either
 search interface. The indexer computes hub and authority scores over the
@@ -161,9 +170,9 @@ phrase" in the browser or run search_cli.py with --phrase. Exact phrase
 queries take two or three words. Indexes built without --ngrams check
 token positions for these queries.
 
-To use HITS ranking, summaries and indexed phrases together in the browser:
+To use HITS ranking, local summaries and indexed phrases in the browser:
 
-  python scripts/search_web.py --hits
+  python scripts/search_web.py --hits --local-model gemma3:4b
 
 To build the optional index files in one pass, run:
 
