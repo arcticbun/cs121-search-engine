@@ -37,8 +37,27 @@ optional labeled partial matches, soft-404 removal, and bounded-memory
 large-page parsing. TEST.txt documents the query evaluation and measurements.
 
 
+CURRENT INDEX (November 29, 2026)
+---------------------------------
+
+  Corpus files                                      55,393
+  Indexed documents                                 40,927
+  Skipped: same URL / exact dup / near-duplicate    1,612 / 2,990 / 9,816
+  Skipped: error pages ("soft 404s")                48
+  Unique tokens (stemmed)                           1,066,103
+  Retrieval files on disk                           481,730.8 KB
+  Partial indexes offloaded before the merge        341 (plus 4 anchor-text partials)
+  Links between corpus pages (PageRank graph)       439,085
+  Build time with all optional files                821 s (part of it alongside
+                                                    another build)
+  Peak memory: building / searching                 337.6 MiB / 125.9 MiB
+
+The retrieval files are index.bin, positions.bin, lookup.tsv, docs.json and
+format.json. The optional n-gram, HITS and summary files add about 612 MiB.
+
+
 MILESTONE 2 INDEX (HISTORICAL)
--------------
+------------------------------
 
   Corpus files                                      55,393
   Indexed documents (after removing duplicates)     40,846
@@ -90,6 +109,9 @@ Options:
   --docs-per-partial N    Documents per partial index before flushing to
                           disk (default: 1000)
   --workers N             Number of parser processes (default: 1; bounded queue when parallel)
+  --summaries             Keep corpus paths, needed for web summaries
+  --hits                  Compute HITS scores, needed for --hits when searching
+  --ngrams                Build the 2-gram and 3-gram phrase indexes
   --keep-partials         Keep the partial index files after merging
   --near-dup-bits N       Max SimHash bit difference for a near-duplicate
                           (default: 3; -1 turns near-duplicate removal off)
@@ -123,7 +145,9 @@ Open http://127.0.0.1:8000 and enter a query. The page shows the top five
 results and query time, with a checkbox to allow partial matches.
 
 For short AI summaries, build the index with --summaries and set
-OPENAI_API_KEY in the web server's environment. If you built with a custom
+OPENAI_API_KEY in the web server's environment, never in a file in this
+project. The server prints at startup whether summaries are on, and prints
+the reason if one fails. If you built with a custom
 corpus or index directory, pass the same --data-dir and --index-dir to the
 web server. Select "Summarize page excerpt" under a result to send its
 excerpt to OpenAI. OPENAI_SUMMARY_MODEL can override the default gpt-4.1-mini.
@@ -136,6 +160,10 @@ Build with --ngrams for indexed exact-phrase search. Select "Match exact
 phrase" in the browser or run search_cli.py with --phrase. Exact phrase
 queries take two or three words. Indexes built without --ngrams check
 token positions for these queries.
+
+To use HITS ranking, summaries and indexed phrases together in the browser:
+
+  python scripts/search_web.py --hits
 
 To build the optional index files in one pass, run:
 
@@ -186,7 +214,10 @@ HOW THE INDEX WORKS
    "www.", and a trailing slash), its exact text, or its 64-bit SimHash
    (within 3 bits) matches a page already indexed. Near-duplicates are found
    by splitting fingerprints into 4 bands of 16 bits, so a new page is only
-   compared with pages sharing a band. Kept pages get sequential integer
+   compared with pages sharing a band. An old wiki revision never replaces a
+   current page: a current page is not dropped for resembling a revision, and
+   if a current page has exactly the same text as a kept revision, the current
+   page's URL is shown instead. Kept pages get sequential integer
    document IDs, and every skip is logged in index/skipped.tsv.
 
 4. Weight important words. Terms in title, h1-h3, b, and strong get a
@@ -208,7 +239,9 @@ HOW THE INDEX WORKS
    was kept). Anchor words are added to the target page's postings, and the
    links form the graph that PageRank runs on.
 
-7. Merge. A k-way merge combines the partials into one final index. Each
+7. Merge. A k-way merge combines the partials into one final index. Partials
+   are first merged in batches of 32, so the build works under the default
+   macOS limit of 256 open files. Each
    term's full postings list is available during the merge, so anchor
    postings are folded in and document frequency, idf, and tf-idf are
    computed then. Positions are read directly from offsets in each partial
@@ -249,6 +282,10 @@ INDEX FILES (index/)
   format.json      Completed-build format version and posting size
   stats.json       Current build analytics and retrieval-file sizes
   skipped.tsv      Skipped pages, reasons, and retained duplicate URLs
+  hits.json        Hub and authority score per document (--hits)
+  ngrams.bin       Document IDs for each 2-gram and 3-gram (--ngrams)
+  ngrams.tsv       Sorted n-gram, byte offset and document frequency (--ngrams)
+  sources.jsonl    Corpus file of each document (--summaries)
 
 The binary layout is documented in src/search_engine/storage.py. An
 anchor-only posting has raw TF zero and no token positions.
@@ -265,11 +302,15 @@ PROJECT LAYOUT
     tokenizer.py   alphanumeric tokenization and Porter stemming
     parser.py      JSON/HTML parsing, important-tag and link extraction
     simhash.py     SimHash fingerprints and banded near-duplicate lookup
-    pagerank.py    PageRank power iteration
+    pagerank.py    PageRank and HITS
+    quality.py     old-revision URL rule shared by indexing and ranking
+    ngrams.py      2-gram and 3-gram phrase index
+    summaries.py   AI summaries of results
     indexer.py     duplicate skipping, partial indexes, anchor text, k-way merge
     search.py      boolean AND retrieval and ranking
     storage.py     binary format and sparse disk vocabulary lookup
-  scripts/         build_index.py, search_cli.py, and evaluate.py
+  scripts/         build_index.py, search_cli.py, search_web.py (with
+                   search_web.html), and evaluate.py
   tests/           pytest tests
   reports/         milestone reports (PDF, plus the Markdown source)
   data/, index/    corpus and generated index (not included; rebuild with
@@ -332,3 +373,7 @@ files on disk. We take responsibility for all of the submitted work.
 
 OpenAI Codex also assisted with the M3 storage and memory changes, ranking
 adjustments, regression tests, full-corpus verification, and documentation.
+
+Claude also reviewed the finished M3 code and wrote the batched merge, the
+old-revision duplicate fix, the threaded web server with summary error
+messages, their tests, and the related README.txt and TEST.txt updates.
