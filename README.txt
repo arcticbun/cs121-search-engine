@@ -19,7 +19,7 @@ STATUS
                under 300 ms per query
                Code and evaluation complete; live demo still required
 
-Extra credit implemented so far:
+Extra credit enabled in a standard build:
 
   - Duplicate removal: exact duplicates and near-duplicates (SimHash) are
     not indexed.
@@ -27,6 +27,9 @@ Extra credit implemented so far:
     ranking.
   - Anchor text: link text is indexed for the page the link points to.
   - PageRank: computed over the corpus link graph and used in ranking.
+
+HOW TO SEARCH describes the browser interface and how to enable summaries,
+HITS ranking, and 2-gram and 3-gram phrase retrieval.
 
 Milestone 3 improvements: separate on-disk positions, sparse vocabulary
 lookup, pivoted length normalization, general revision/directory penalties,
@@ -128,6 +131,15 @@ excerpt to OpenAI. OPENAI_SUMMARY_MODEL can override the default gpt-4.1-mini.
 To include HITS in ranking, build with --hits and pass --hits to either
 search interface. The indexer computes hub and authority scores over the
 same link graph as PageRank. HITS gives extra weight to authority scores.
+
+Build with --ngrams for indexed exact-phrase search. Select "Match exact
+phrase" in the browser or run search_cli.py with --phrase. Exact phrase
+queries take two or three words. Indexes built without --ngrams check
+token positions for these queries.
+
+To build the optional index files in one pass, run:
+
+  python scripts/build_index.py --summaries --hits --ngrams
 
 
 HOW TO RUN THE TESTS

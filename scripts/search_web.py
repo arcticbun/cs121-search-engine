@@ -55,24 +55,31 @@ class SearchPage(BaseHTTPRequestHandler):
     def send_page(self, params, summary_url=None):
         query = params.get("q", [""])[0].strip()
         partial = params.get("partial") == ["1"]
+        phrase = params.get("phrase") == ["1"]
         status = ""
         results_html = []
         if query:
             start = perf_counter()
-            response = self.server.engine.search_response(query, allow_partial=partial)
-            elapsed = (perf_counter() - start) * 1000
-            if response.partial:
-                status = "No page has every term. Showing partial matches. "
-            count = len(response.results)
-            if count:
-                status += f"{count} {'result' if count == 1 else 'results'} in {elapsed:.1f} ms"
+            try:
+                response = self.server.engine.search_response(query, allow_partial=partial,
+                                                              exact_phrase=phrase)
+            except ValueError as exc:
+                status = str(exc)
             else:
-                status += "No results."
-            for result in response.results:
-                summary = self.get_summary(result.url) if summary_url == result.url else ""
-                results_html.append(self.result_html(result, query, partial, summary))
+                elapsed = (perf_counter() - start) * 1000
+                if response.partial:
+                    status = "No page has every term. Showing partial matches. "
+                count = len(response.results)
+                if count:
+                    status += f"{count} {'result' if count == 1 else 'results'} in {elapsed:.1f} ms"
+                else:
+                    status += "No results."
+                for result in response.results:
+                    summary = self.get_summary(result.url) if summary_url == result.url else ""
+                    results_html.append(self.result_html(result, query, partial, phrase, summary))
         body = self.server.template.substitute(
             query=escape(query), partial="checked" if partial else "",
+            phrase="checked" if phrase else "",
             status=escape(status), results="".join(results_html),
         ).encode("utf-8", errors="replace")
         self.send_response(200)
@@ -94,7 +101,7 @@ class SearchPage(BaseHTTPRequestHandler):
         except (OSError, ValueError, KeyError, TypeError):
             return "Summary unavailable. Check the corpus path and API configuration."
 
-    def result_html(self, result, query, partial, summary):
+    def result_html(self, result, query, partial, phrase, summary):
         url = escape(result.url)
         title = escape(result.title or result.url)
         if result.url.startswith(("http://", "https://")):
@@ -104,10 +111,11 @@ class SearchPage(BaseHTTPRequestHandler):
             summary_html = f'<p class="summary" role="status">{escape(summary)}</p>'
         elif result.url in self.server.sources:
             partial_field = '<input type="hidden" name="partial" value="1">' if partial else ""
+            phrase_field = '<input type="hidden" name="phrase" value="1">' if phrase else ""
             summary_html = (
                 '<form class="summary" method="post" action="/summarize">'
                 f'<input type="hidden" name="q" value="{escape(query)}">'
-                f'<input type="hidden" name="url" value="{url}">{partial_field}'
+                f'<input type="hidden" name="url" value="{url}">{partial_field}{phrase_field}'
                 '<button type="submit">Summarize page excerpt</button></form>'
             )
         return f'<li><h2>{title}</h2><p class="url">{url}</p>{summary_html}</li>'
@@ -122,7 +130,7 @@ def main():
     args = parser.parse_args()
     template = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
     try:
-        with SearchEngine(args.index_dir, use_hits=args.hits) as engine, \
+        with SearchEngine(args.index_dir, use_hits=args.hits, use_ngrams=True) as engine, \
              HTTPServer(("127.0.0.1", args.port), SearchPage) as server:
             server.engine = engine
             server.template = template

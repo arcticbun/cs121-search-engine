@@ -69,11 +69,13 @@ from .config import (
     INDEX_DIR,
     NEAR_DUPLICATE_BITS,
 )
+from .ngrams import build_ngram_index
 from .pagerank import hits, pagerank, scale_ranks
 from .parser import ParsedDoc, PlainTextRecord, open_document, url_key
 from .simhash import NearDuplicateIndex, compute_simhash_counts
 from .tokenizer import tokenize_and_stem, iter_stems
 from .storage import (INDEX_FILE, LOOKUP_FILE, DOCS_FILE, POSITIONS_FILE, SOURCES_FILE, HITS_FILE,
+                      NGRAM_INDEX_FILE, NGRAM_LOOKUP_FILE,
                       FORMAT_FILE, FORMAT_VERSION, POSTING, POSITION)
 
 # One bit per important tag, e.g. title=1, h1=2, h2=4, h3=8, b=16, strong=32.
@@ -154,18 +156,22 @@ def _plain_hash(lines):
     return trimmed.hexdigest()
 
 
+def _document_stems(doc):
+    if isinstance(doc, PlainTextRecord):
+        return chain.from_iterable(iter_stems(line) for line in doc.lines())
+    return iter_stems(doc.text)
+
+
 def _process_parsed_document(doc):
     if isinstance(doc, PlainTextRecord):
         text_hash = _plain_hash(doc.lines())
-        terms = chain.from_iterable(iter_stems(line) for line in doc.lines())
     else:
         text_hash = _text_hash(doc.text)
-        terms = iter_stems(doc.text)
     postings: dict[str, list] = {}
 
     # Body text: every occurrence counts once and records its position.
     num_tokens = 0
-    for pos, term in enumerate(terms):
+    for pos, term in enumerate(_document_stems(doc)):
         num_tokens += 1
         p = postings.get(term)
         if p is None:
@@ -220,6 +226,13 @@ def _document_paths(directory):
             yield path
 
 
+def _documents_for_ngrams(data_dir, sources_path):
+    with sources_path.open(encoding="utf-8") as sources:
+        for doc_id, line in enumerate(sources):
+            with open_document(data_dir / json.loads(line)) as doc:
+                yield doc_id, _document_stems(doc)
+
+
 def _bounded_documents(pool, paths, workers):
     """Keep at most two documents per worker in flight, in input order."""
     paths = iter(paths)
@@ -247,6 +260,7 @@ def build_index(
     *,
     with_sources: bool = False,
     with_hits: bool = False,
+    with_ngrams: bool = False,
 ) -> dict:
     """Build the full index from `data_dir` into `index_dir`. Returns the stats dict.
 
@@ -298,7 +312,8 @@ def build_index(
     try:
         with open(links_path, "w", encoding="utf-8") as links_out, \
              open(index_dir / SKIPPED_FILE, "w", encoding="utf-8") as skip_out, \
-             (sources_path.open("w", encoding="utf-8") if with_sources else nullcontext()) as sources:
+             (sources_path.open("w", encoding="utf-8") if with_sources or with_ngrams
+              else nullcontext()) as sources:
             skip_out.write("skipped_url\treason\tkept_url\n")
             for n, (path, result) in enumerate(results, 1):
                 if pool is None:
@@ -407,6 +422,13 @@ def build_index(
         doc["pr"] = round(pr, 6)
     with open(index_dir / DOCS_FILE, "w", encoding="utf-8") as f:
         json.dump(docs, f)
+
+    if with_ngrams:
+        print("Indexing two- and three-term phrases...")
+        build_ngram_index(_documents_for_ngrams(data_dir, sources_path), index_dir, partial_dir)
+    else:
+        for name in (NGRAM_INDEX_FILE, NGRAM_LOOKUP_FILE):
+            (index_dir / name).unlink(missing_ok=True)
 
     if with_sources:
         sources_path.replace(index_dir / SOURCES_FILE)

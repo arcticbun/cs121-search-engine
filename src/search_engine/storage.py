@@ -16,6 +16,9 @@ LOOKUP_FILE = "lookup.tsv"
 DOCS_FILE = "docs.json"
 SOURCES_FILE = "sources.jsonl"
 HITS_FILE = "hits.json"
+NGRAM_INDEX_FILE = "ngrams.bin"
+NGRAM_LOOKUP_FILE = "ngrams.tsv"
+NGRAM_DOC_ID = Struct("<I")
 FORMAT_FILE = "format.json"
 FORMAT_VERSION = 2
 POSTING = Struct("<IIfIfQI")
@@ -30,15 +33,13 @@ class DiskLookup:
         self.terms: list[str] = []
         self.offsets: list[int] = []
         self.count = 0
-        while True:
-            offset = self.file.tell()
-            line = self.file.readline()
-            if not line:
-                break
+        offset = 0
+        for line in self.file:
             if self.count % 128 == 0:
                 self.terms.append(line.split(b"\t", 1)[0].decode("utf-8"))
                 self.offsets.append(offset)
             self.count += 1
+            offset += len(line)
 
     def get(self, term: str):
         block = bisect_right(self.terms, term) - 1

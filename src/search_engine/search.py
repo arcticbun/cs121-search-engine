@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from .config import (INDEX_DIR, HITS_WEIGHT, PAGERANK_WEIGHT, PHRASE_WEIGHT, PROXIMITY_WEIGHT,
                      RERANK_DEPTH, NORM_SLOPE, REVISION_PENALTY, DIRECTORY_PENALTY)
 from .storage import (DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE, FORMAT_FILE, HITS_FILE,
+                      NGRAM_DOC_ID, NGRAM_INDEX_FILE, NGRAM_LOOKUP_FILE,
                       FORMAT_VERSION, POSTING, POSITION, DiskLookup)
 from .tokenizer import tokenize_and_stem
 
@@ -55,7 +56,8 @@ def _quality_factor(url: str, title: str) -> float:
 
 
 class SearchEngine:
-    def __init__(self, index_dir: Path = INDEX_DIR, *, use_hits: bool = False):
+    def __init__(self, index_dir: Path = INDEX_DIR, *, use_hits: bool = False,
+                 use_ngrams: bool = False):
         index_dir = Path(index_dir)
         try:
             metadata = json.loads((index_dir / FORMAT_FILE).read_text(encoding="utf-8"))
@@ -80,6 +82,13 @@ class SearchEngine:
                     raise ValueError("HITS scores do not match the index. Rebuild with --hits.")
             self.index_file = stack.enter_context(open(index_dir / INDEX_FILE, "rb"))
             self.positions_file = stack.enter_context(open(index_dir / POSITIONS_FILE, "rb"))
+            self.ngram_lookup = None
+            ngram_lookup_path = index_dir / NGRAM_LOOKUP_FILE
+            ngram_index_path = index_dir / NGRAM_INDEX_FILE
+            if use_ngrams and ngram_lookup_path.is_file() and ngram_index_path.is_file():
+                self.ngram_lookup = DiskLookup(ngram_lookup_path)
+                stack.callback(self.ngram_lookup.close)
+                self.ngram_file = stack.enter_context(ngram_index_path.open("rb"))
             self._resources = stack.pop_all()
         self.average_norm = sum(d["norm"] for d in self.docs) / max(1, len(self.docs)) or 1.0
         for doc in self.docs:
@@ -117,10 +126,13 @@ class SearchEngine:
         """Strict AND API: every returned page contains every distinct stem."""
         return self.search_response(query, k).results
 
-    def search_response(self, query: str, k: int = 5, *, allow_partial: bool = False) -> SearchResponse:
+    def search_response(self, query: str, k: int = 5, *, allow_partial: bool = False,
+                        exact_phrase: bool = False) -> SearchResponse:
         if k <= 0:
             return SearchResponse([])
         query_terms = tokenize_and_stem(query)
+        if exact_phrase and len(query_terms) not in (2, 3):
+            raise ValueError("Exact phrase search requires two or three words.")
         if not query_terms:
             return SearchResponse([])
         query_tf = Counter(query_terms)
@@ -133,7 +145,10 @@ class SearchEngine:
         if not found:
             return SearchResponse([])
         matches = {}
-        candidates = None
+        indexed_phrase = exact_phrase and self.ngram_lookup is not None
+        candidates = self._phrase_docs(query_terms) if indexed_phrase else None
+        if indexed_phrase and not candidates:
+            return SearchResponse([])
         if not missing:
             for term, entry in found:
                 postings = self._read_postings(entry, candidates)
@@ -143,10 +158,13 @@ class SearchEngine:
                     break
         partial = missing or not candidates
         if partial:
-            if not allow_partial:
+            if exact_phrase or not allow_partial:
                 return SearchResponse([])
             matches = {term: self._read_postings(entry) for term, entry in found}
         else:
+            if exact_phrase and not indexed_phrase:
+                candidates = {d for d in candidates if _phrase_found(
+                    [self._positions(matches[t][d]) for t in query_terms])}
             matches = {term: {d: rows[d] for d in candidates} for term, rows in matches.items()}
 
         query_weights = {term: (1 + math.log10(query_tf[term])) * entry[2] for term, entry in found}
@@ -171,7 +189,11 @@ class SearchEngine:
         results = []
         for d in top:
             score = scores[d]
-            if len(query_terms) > 1:
+            if exact_phrase:
+                # A contiguous phrase already gives the highest proximity bonus.
+                bonus = PHRASE_WEIGHT + (PROXIMITY_WEIGHT if len(query_tf) > 1 else 0.0)
+                score += bonus * self.docs[d]["quality"]
+            elif len(query_terms) > 1:
                 positions = {term: self._positions(matches.get(term, {}).get(d)) for term in query_tf}
                 bonus = PHRASE_WEIGHT * _phrase_found([positions[t] for t in query_terms])
                 bonus += PROXIMITY_WEIGHT * _proximity(list(positions.values()))
@@ -180,6 +202,17 @@ class SearchEngine:
         results.sort(key=lambda item: (-item[0], item[1]))
         return SearchResponse([Result(self.docs[d]["url"], self.docs[d].get("title", ""), round(score, 4))
                                for score, d in results[:k]], partial=partial)
+
+    def _phrase_docs(self, terms):
+        entry = self.ngram_lookup.get(" ".join(terms))
+        if entry is None:
+            return set()
+        offset, count, _ = entry
+        self.ngram_file.seek(offset)
+        raw = self.ngram_file.read(count * NGRAM_DOC_ID.size)
+        if len(raw) != count * NGRAM_DOC_ID.size:
+            raise ValueError("Truncated n-gram postings. Rebuild with --ngrams.")
+        return {doc_id for (doc_id,) in NGRAM_DOC_ID.iter_unpack(raw)}
 
     def _positions(self, posting):
         if posting is None or posting[2] == 0:

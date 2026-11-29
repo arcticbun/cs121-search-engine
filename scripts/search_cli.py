@@ -21,11 +21,12 @@ if __name__ == "__main__":
     ap.add_argument("--partial", action="store_true",
                     help="show labeled partial matches only when AND finds nothing")
     ap.add_argument("--hits", action="store_true", help="use HITS scores in ranking")
+    ap.add_argument("--phrase", action="store_true", help="match exact phrases of two or three words")
     args = ap.parse_args()
 
     start = time.perf_counter()
     try:
-        engine = SearchEngine(args.index_dir, use_hits=args.hits)
+        engine = SearchEngine(args.index_dir, use_hits=args.hits, use_ngrams=args.phrase)
     except (OSError, ValueError) as exc:
         ap.exit(1, f"{exc}\n")
     print(f"Loaded index metadata for {len(engine.docs):,} pages in "
@@ -40,7 +41,12 @@ if __name__ == "__main__":
         if not q:
             continue
         start = time.perf_counter()
-        response = engine.search_response(q, args.k, allow_partial=args.partial)
+        try:
+            response = engine.search_response(q, args.k, allow_partial=args.partial,
+                                              exact_phrase=args.phrase)
+        except ValueError as exc:
+            print(exc)
+            continue
         results = response.results
         elapsed = (time.perf_counter() - start) * 1000
         if response.partial:

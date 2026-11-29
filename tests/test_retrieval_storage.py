@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from search_engine.indexer import build_index
+from search_engine import ngrams
 from search_engine.search import SearchEngine, _quality_factor
 from search_engine.storage import DiskLookup, LOOKUP_FILE, INDEX_FILE, POSITIONS_FILE, DOCS_FILE
 
@@ -36,6 +37,37 @@ def test_sparse_lookup_block_boundaries(tmp_path):
         assert lookup.get("zzz") is None
     finally:
         lookup.close()
+
+
+def test_ngram_retrieval_matches_positions_across_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(ngrams, "MAX_PARTIAL_POSTINGS", 3)
+    monkeypatch.setattr(ngrams, "MERGE_FAN_IN", 2)
+    pages = [
+        ("https://a.test/one", "alpha beta gamma alpha beta gamma"),
+        ("https://a.test/two", "alpha extra beta gamma"),
+        ("https://a.test/three", "gamma alpha beta"),
+        ("https://a.test/four", "alpha alpha beta alpha"),
+    ]
+    index = make_index(tmp_path, pages, with_ngrams=True)
+    expectations = {
+        "alpha beta": {pages[0][0], pages[2][0], pages[3][0]},
+        "alpha beta gamma": {pages[0][0]},
+        "alpha alpha beta": {pages[3][0]},
+        "alpha gamma": set(),
+        "alpha nonexistent": set(),
+    }
+    with SearchEngine(index) as fallback, SearchEngine(index, use_ngrams=True) as indexed:
+        def unexpected_positions(_):
+            pytest.fail("Indexed phrase search read token positions")
+
+        monkeypatch.setattr(indexed, "_positions", unexpected_positions)
+        assert indexed.ngram_lookup.get("alpha beta")[1] == 3
+        for query, urls in expectations.items():
+            response = indexed.search_response(query, allow_partial=True, exact_phrase=True)
+            assert response == fallback.search_response(query, exact_phrase=True)
+            assert {result.url for result in response.results} == urls
+        with pytest.raises(ValueError, match="two or three words"):
+            indexed.search_response("alpha", exact_phrase=True)
 
 
 def test_and_and_labeled_opt_in_fallback(tmp_path):
