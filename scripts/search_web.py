@@ -1,17 +1,13 @@
 """Serve the existing search index in a browser on the local machine."""
 import argparse
 import json
-import os
 import sys
-from functools import partial
 from html import escape
-from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from string import Template
 from threading import Lock
 from time import perf_counter
-from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -19,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from search_engine.config import DATA_DIR, INDEX_DIR
 from search_engine.search import SearchEngine
 from search_engine.storage import SOURCES_FILE
-from search_engine.summaries import local_summarizer, summarize_page
+from search_engine.summaries import local_summarizer
 
 
 class SearchServer(ThreadingHTTPServer):
@@ -113,13 +109,8 @@ class SearchPage(BaseHTTPRequestHandler):
             return "Summary unavailable for this result."
         try:
             return self.server.summarize(self.server.data_dir, source)
-        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
-            # Say why in the server's terminal. Only the HTTP status is printed,
-            # because an API error body can echo part of the key.
-            reason = f"HTTP {exc.code} from OpenAI" if isinstance(exc, HTTPError) else str(exc)
-            if "Bearer" in reason:      # a malformed key is quoted in this error
-                reason = "OPENAI_API_KEY contains invalid characters"
-            print(f"Summary failed: {reason}", file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            print(f"Summary failed: {exc}", file=sys.stderr)
             return "Summary unavailable. Check the server terminal for details."
 
     def result_html(self, result, query, partial, phrase, summary):
@@ -158,24 +149,18 @@ def main():
             server.search_lock = Lock()
             server.template = template
             server.data_dir = args.data_dir
-            api_key = os.environ.get("OPENAI_API_KEY", "").strip()
-            model = args.local_model or os.environ.get("OPENAI_SUMMARY_MODEL") or "gpt-4.1-mini"
             source_file = args.index_dir / SOURCES_FILE
             server.sources = {}
-            if (args.local_model or api_key) and source_file.is_file():
-                if args.local_model:
-                    server.summarize = local_summarizer(model)
-                else:
-                    server.summarize = partial(summarize_page, api_key=api_key, model=model)
+            if args.local_model and source_file.is_file():
+                server.summarize = local_summarizer(args.local_model)
                 with source_file.open(encoding="utf-8") as sources:
                     server.sources = {
                         doc["url"]: json.loads(line)
                         for doc, line in zip(engine.docs, sources, strict=True)
                     }
-                backend = "Ollama" if args.local_model else "OpenAI"
-                print(f"Summaries: on ({backend}, {model})")
-            elif not args.local_model and not api_key:
-                print("Summaries: off (use --local-model or set OPENAI_API_KEY)")
+                print(f"Summaries: on (Ollama, {args.local_model})")
+            elif not args.local_model:
+                print("Summaries: off (use --local-model)")
             else:
                 print("Summaries: off (rebuild the index with --summaries)")
             print(f"Search: http://127.0.0.1:{server.server_port}", flush=True)

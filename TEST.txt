@@ -124,7 +124,7 @@ limit in a random sample of 1,500. The search row repeats four queries while
 summaries run and is not the full evaluation. A missing model or a stopped
 Ollama gives a clear error. Summary accuracy was not scored. A small model
 makes mistakes; for example, it muddles the founding dates on the ICS About
-page. OpenAI summaries have only been tested without external calls.
+page.
 
 
 FULL-CORPUS RECHECK - NOVEMBER 24, 2026
@@ -306,7 +306,7 @@ H. Serve each browser connection on its own thread with a timeout. One idle
 I. Limit local summaries to the first 6,000 characters and set an 8,192-token
    context. Tables and logs use far more tokens per character than prose, so
    12,000 characters overflowed the 4,096-token context in use before. The
-   prompt, also used for OpenAI, now asks for the summary with no introduction.
+   prompt now asks for the summary with no introduction.
 
 No ranking rule checks for a specific evaluation query or preferred URL.
 Soft-404 removal and prevention of partial matches leaking into AND results
@@ -433,7 +433,7 @@ soft 404s, PageRank, position scoring, sparse lookup boundaries, position reads
 restricted to the shortlist, general quality penalties, truncated indexes,
 serial/parallel output agreement, large-document parsing and hashing, batched
 merging under a low open-file limit, revisions versus duplicates, n-grams,
-HITS, summary requests (no external calls), local summary input limits, and
+HITS, summary requests (with a fake model), summary input limits, and
 concurrent web searches. The local summary tests need langchain-ollama and are
 skipped without it. All 57 tests passed on November 30.
 

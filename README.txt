@@ -144,7 +144,7 @@ To search in a browser, run:
 Open http://127.0.0.1:8000 and enter a query. The page shows the top five
 results and query time, with a checkbox to allow partial matches.
 
-To enable summaries, build the index with --summaries. For local summaries,
+Summaries use a local model. To enable them, build with --summaries, then
 install Ollama and keep it running while using the web server. Pull Gemma
 and install the LangChain integration in the project environment:
 
@@ -152,19 +152,15 @@ and install the LangChain integration in the project environment:
   python -m pip install langchain-ollama
   python scripts/search_web.py --local-model gemma3:4b
 
-For OpenAI summaries, set OPENAI_API_KEY in the server's environment and
-start search_web.py without --local-model. OPENAI_SUMMARY_MODEL can override
-the default gpt-4.1-mini. Keep the key out of the project files.
-
-Select "Summarize page excerpt" under a result. The server prints which
-backend is active and reports summary errors in the terminal. If you built
+Select "Summarize page excerpt" under a result. The server prints whether
+summaries are on and reports summary errors in the terminal. If you built
 with a custom corpus or index directory, pass the same --data-dir and
 --index-dir to the web server.
 
 Long pages are summarized from their beginning only: the first 6,000
-characters for a local model, with an 8,192-token context, or 12,000 for
-OpenAI. The search time shown does not include the summary. Summaries do not
-affect results or ranking, and a small local model can get details wrong.
+characters, with an 8,192-token context. The search time shown does not
+include the summary. Summaries do not affect results or ranking, and a small
+local model can get details wrong.
 
 To include HITS in ranking, build with --hits and pass --hits to either
 search interface. The indexer computes hub and authority scores over the
@@ -319,7 +315,7 @@ PROJECT LAYOUT
     pagerank.py    PageRank and HITS
     quality.py     old-revision URL rule shared by indexing and ranking
     ngrams.py      2-gram and 3-gram phrase index
-    summaries.py   summaries of results (local model via LangChain, or OpenAI)
+    summaries.py   summaries of results (local model through LangChain)
     indexer.py     duplicate skipping, partial indexes, anchor text, k-way merge
     search.py      boolean AND retrieval and ranking
     storage.py     binary format and sparse disk vocabulary lookup

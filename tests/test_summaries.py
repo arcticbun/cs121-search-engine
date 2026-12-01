@@ -1,7 +1,6 @@
 """Check source alignment and the summary request without external calls."""
 import json
 import sys
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,23 +30,17 @@ def test_summary_sources_follow_retained_document_ids(tmp_path):
     assert not source_file.exists()
 
 
-def test_summary_uses_bounded_page_content(tmp_path, monkeypatch):
-    path = tmp_path / "page.json"
-    path.write_text(json.dumps({"content": "<p>" + "test text " * 2000 + "</p>"}))
-
-    def fake_open(request, timeout):
-        payload = json.loads(request.data)
-        assert request.full_url == "https://api.openai.com/v1/responses"
-        assert len(payload["input"]) <= summaries.EXCERPT_CHARS
-        assert payload["input"].startswith("test text ") and "<p>" not in payload["input"]
-        assert payload["store"] is False
-        return BytesIO(json.dumps({"output": [{"type": "message", "content": [
-            {"type": "output_text", "text": "Example summary."}]}]}).encode())
-
-    monkeypatch.setattr(summaries, "urlopen", fake_open)
-    assert summaries.summarize_page(tmp_path, "page.json", "test-key", "test-model") == "Example summary."
+def test_excerpt_is_bounded_and_stays_inside_the_corpus(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    page = json.dumps({"content": "<p>" + "test text " * 2000 + "</p>"})
+    (corpus / "page.json").write_text(page)
+    (tmp_path / "outside.json").write_text(page)
+    excerpt = summaries._page_excerpt(corpus, "page.json")
+    assert excerpt.startswith("test text ") and "<p>" not in excerpt
+    assert len(excerpt) <= summaries.EXCERPT_CHARS
     with pytest.raises(ValueError, match="outside"):
-        summaries.summarize_page(tmp_path, "../page.json", "test-key", "test-model")
+        summaries._page_excerpt(corpus, "../outside.json")
 
 
 def test_local_summary_passes_visible_text_without_tracing(tmp_path, monkeypatch):

@@ -1,6 +1,5 @@
 """Batched merging, revision/duplicate interaction, and the threaded web server."""
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -97,10 +96,9 @@ def test_current_page_is_not_dropped_for_a_similar_revision(tmp_path):
 def test_web_server_survives_idle_connections_and_parallel_searches(tmp_path):
     index, _, _ = build(tmp_path, [(f"https://a.test/{i}", f"alpha beta only{i}") for i in range(40)],
                         near_duplicate_bits=-1)
-    env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
     server = subprocess.Popen([sys.executable, str(ROOT / "scripts/search_web.py"), "--index-dir",
                                str(index), "--port", "0"], stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, text=True, env=env)
+                              stderr=subprocess.DEVNULL, text=True)
     try:
         url = next(line.split()[1] for line in server.stdout if line.startswith("Search:"))
 
