@@ -59,7 +59,8 @@ worker; built with --summaries --hits --ngrams under a 256 open-file limit.
 
 PASS: all 120 timed searches (24 queries x 5) were under 300 ms, and both
 memory peaks are smaller than the retrieval files, even without counting the
-optional n-gram, HITS and summary files. All 57 automated tests passed.
+optional n-gram, HITS and summary files. All 57 automated tests at the time
+passed; see AUTOMATED CHECKS for the current count.
 
 The stress query (01) exceeds the preferred 100 ms target. The evaluator uses
 default ranking, without HITS or exact-phrase mode. A separate check with HITS
@@ -75,7 +76,8 @@ Compared with the November 29 index (before change J), the first result is the
 same for all 24 queries, and only the top five of query 12 changed. These
 single-term searches returned an unrelated blank page first before change J:
 redmiles, chen, cs122a, xml. The first three now return that person's or
-course's own page, and xml returns a course project page.
+course's old address, a blank page that redirects to the current site, and xml
+returns a course project page.
 
 November 29 (changes F-H): 40,927 documents, worst query 162.5 ms, peak RSS
 337.6 MiB building and 125.9 MiB searching. The version before F-H took
@@ -455,8 +457,9 @@ restricted to the shortlist, general quality penalties, truncated indexes,
 serial/parallel output agreement, large-document parsing and hashing, batched
 merging under a low open-file limit, revisions versus duplicates, blank pages,
 n-grams, HITS, summary requests (with a fake model), summary input limits, and
-concurrent web searches. The local summary tests need langchain-ollama and are
-skipped without it. All 57 tests passed on November 30.
+concurrent web searches. Two local summary tests need langchain-ollama and are
+skipped without it. Another checks that blank results have no summary button,
+using a fake model. All 58 tests passed.
 
 The full-index audit additionally checks every posting's document ID, order,
 TF, TF-IDF, byte offsets, position counts and position bounds, as well as

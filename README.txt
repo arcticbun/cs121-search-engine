@@ -156,6 +156,9 @@ summaries are on and reports summary errors in the terminal. If you built
 with a custom corpus or index directory, pass the same --data-dir and
 --index-dir to the web server.
 
+Blank pages (no words) have no summary button, because there is nothing to
+summarize. They can still appear in results through the text of links to them.
+
 Long pages are summarized from their beginning only: the first 6,000
 characters, with an 8,192-token context. The search time shown does not
 include the summary. Summaries do not affect results or ranking, and a small

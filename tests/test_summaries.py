@@ -1,8 +1,12 @@
 """Check source alignment and the summary request without external calls."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -88,3 +92,54 @@ def test_local_summary_input_fits_context(tmp_path, monkeypatch):
     # Even at one token per character, the prompt and the reply must fit.
     assert len(messages["system"]) + len(messages["human"]) + settings["num_predict"] < settings["num_ctx"]
     assert "Output only the summary" in messages["system"]
+
+
+def test_blank_results_have_no_summary_button(tmp_path):
+    """A blank page can match through link text, but has nothing to summarize."""
+    corpus, index, stubs = (tmp_path / name for name in ("corpus", "index", "stubs"))
+    for folder in (corpus, stubs):
+        folder.mkdir()
+    blank, hub = "https://a.test/blank", "https://a.test/hub"
+    for name, url, content in (("a.json", blank, ""),
+                               ("b.json", hub, "staff <a href='/blank'>lopes</a>")):
+        (corpus / name).write_text(json.dumps({"url": url, "content": content}))
+    build_index(corpus, index, near_duplicate_bits=-1, with_sources=True)
+
+    # Stand-ins for the optional packages, so this runs without them or Ollama.
+    for module, code in {
+        "httpx": "class HTTPError(Exception): pass",
+        "ollama": "class ResponseError(Exception): pass",
+        "langsmith": "from contextlib import nullcontext\n"
+                     "def tracing_context(**settings): return nullcontext()",
+        "langchain_ollama": "from types import SimpleNamespace\n"
+                            "class ChatOllama:\n"
+                            "    def __init__(self, **settings): pass\n"
+                            "    def invoke(self, messages): return SimpleNamespace(content='Fake summary.')",
+    }.items():
+        (stubs / f"{module}.py").write_text(code)
+
+    script = Path(__file__).resolve().parents[1] / "scripts/search_web.py"
+    server = subprocess.Popen(
+        [sys.executable, str(script), "--index-dir", str(index), "--data-dir", str(corpus),
+         "--local-model", "fake", "--port", "0"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        env={**os.environ, "PYTHONPATH": str(stubs)})
+    try:
+        address = next(line.split()[1] for line in server.stdout if line.startswith("Search:"))
+
+        def summarize(url):
+            body = urlencode({"q": "lopes", "url": url}).encode()
+            request = Request(f"{address}/summarize", data=body, headers={"Origin": address})
+            return urlopen(request, timeout=5).read().decode()
+
+        page = urlopen(f"{address}/?q=lopes", timeout=5).read().decode()
+        assert f"{blank}</p>" in page and f"{hub}</p>" in page      # both are results
+        assert f'name="url" value="{hub}"' in page
+        assert f'name="url" value="{blank}"' not in page
+        assert "Fake summary." in summarize(hub)
+        # Asking for it directly, without a button, must not reach the model.
+        refused = summarize(blank)
+        assert "Summary unavailable for this result." in refused and "Fake summary." not in refused
+    finally:
+        server.kill()
+        server.communicate()
