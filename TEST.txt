@@ -100,6 +100,33 @@ group's homepage, and one news article replaced another at the end of 12.
   24         7.6        7.6   AND
 
 
+LOCAL SUMMARIES - NOVEMBER 30, 2026
+-----------------------------------
+
+Run with gemma3:4b on Ollama 0.40.19 through langchain-ollama 1.2.0, on an
+Apple M2 Pro with 16 GB of memory. Times vary between runs.
+
+  Web server, 24 result pages              Before change I   After
+  Summaries returned                              24          24
+  Started with filler ("Here's a summary")         2           0
+  Median / slowest wait (s)                   4.8 / 9.8   4.0 / 6.6
+  Slowest search during a summary (ms)           165.9        84.1
+
+  Long pages, summarizer called directly
+  Summaries returned (of 68)                      49          68
+  Median / slowest wait (s)                 10.3 / 12.3*  6.1 / 15.3
+
+  * Successful pages only; the other 19 were rejected by the model.
+
+The 24 pages are the top four results of six queries, including all four
+required ones. The 68 are every page that reached the old 12,000-character
+limit in a random sample of 1,500. The search row repeats four queries while
+summaries run and is not the full evaluation. A missing model or a stopped
+Ollama gives a clear error. Summary accuracy was not scored. A small model
+makes mistakes; for example, it muddles the founding dates on the ICS About
+page. OpenAI summaries have only been tested without external calls.
+
+
 FULL-CORPUS RECHECK - NOVEMBER 24, 2026
 --------------------------------------
 
@@ -276,6 +303,11 @@ H. Serve each browser connection on its own thread with a timeout. One idle
    connection used to block every search. Searches take turns on the index
    files; a slow summary request does not hold them up.
 
+I. Limit local summaries to the first 6,000 characters and set an 8,192-token
+   context. Tables and logs use far more tokens per character than prose, so
+   12,000 characters overflowed the 4,096-token context in use before. The
+   prompt, also used for OpenAI, now asks for the summary with no introduction.
+
 No ranking rule checks for a specific evaluation query or preferred URL.
 Soft-404 removal and prevention of partial matches leaking into AND results
 were already present before this evaluation; their regression tests remain.
@@ -401,7 +433,9 @@ soft 404s, PageRank, position scoring, sparse lookup boundaries, position reads
 restricted to the shortlist, general quality penalties, truncated indexes,
 serial/parallel output agreement, large-document parsing and hashing, batched
 merging under a low open-file limit, revisions versus duplicates, n-grams,
-HITS, summary requests (no external calls), and concurrent web searches.
+HITS, summary requests (no external calls), local summary input limits, and
+concurrent web searches. The local summary tests need langchain-ollama and are
+skipped without it. All 57 tests passed on November 30.
 
 The full-index audit additionally checks every posting's document ID, order,
 TF, TF-IDF, byte offsets, position counts and position bounds, as well as

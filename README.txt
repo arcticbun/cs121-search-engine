@@ -161,6 +161,11 @@ backend is active and reports summary errors in the terminal. If you built
 with a custom corpus or index directory, pass the same --data-dir and
 --index-dir to the web server.
 
+Long pages are summarized from their beginning only: the first 6,000
+characters for a local model, with an 8,192-token context, or 12,000 for
+OpenAI. The search time shown does not include the summary. Summaries do not
+affect results or ranking, and a small local model can get details wrong.
+
 To include HITS in ranking, build with --hits and pass --hits to either
 search interface. The indexer computes hub and authority scores over the
 same link graph as PageRank. HITS gives extra weight to authority scores.
@@ -314,7 +319,7 @@ PROJECT LAYOUT
     pagerank.py    PageRank and HITS
     quality.py     old-revision URL rule shared by indexing and ranking
     ngrams.py      2-gram and 3-gram phrase index
-    summaries.py   AI summaries of results
+    summaries.py   summaries of results (local model via LangChain, or OpenAI)
     indexer.py     duplicate skipping, partial indexes, anchor text, k-way merge
     search.py      boolean AND retrieval and ranking
     storage.py     binary format and sparse disk vocabulary lookup
@@ -385,4 +390,5 @@ adjustments, regression tests, full-corpus verification, and documentation.
 
 Claude also reviewed the finished M3 code and wrote the batched merge, the
 old-revision duplicate fix, the threaded web server with summary error
-messages, their tests, and the related README.txt and TEST.txt updates.
+messages, the local summary input limits and prompt wording, their tests,
+and the related README.txt and TEST.txt updates.
