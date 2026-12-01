@@ -154,9 +154,11 @@ def main():
             if args.local_model and source_file.is_file():
                 server.summarize = local_summarizer(args.local_model)
                 with source_file.open(encoding="utf-8") as sources:
+                    # Blank pages can rank through incoming anchor text.
                     server.sources = {
                         doc["url"]: json.loads(line)
                         for doc, line in zip(engine.docs, sources, strict=True)
+                        if doc["length"] > 0
                     }
                 print(f"Summaries: on (Ollama, {args.local_model})")
             elif not args.local_model:
