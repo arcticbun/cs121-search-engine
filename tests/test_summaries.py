@@ -71,3 +71,27 @@ def test_local_summary_passes_visible_text_without_tracing(tmp_path, monkeypatch
     monkeypatch.setattr(langchain, "ChatOllama", fake_model)
     summarize = summaries.local_summarizer("gemma3:4b")
     assert summarize(tmp_path, "page.json") == "Local summary."
+
+
+def test_local_summary_input_fits_context(tmp_path, monkeypatch):
+    """Dense pages used to overflow the local model's context and fail."""
+    langchain = pytest.importorskip("langchain_ollama")
+    text = "".join(str(i % 10) for i in range(15_000))
+    (tmp_path / "page.json").write_text(json.dumps({"content": f"<p>{text}</p>"}))
+    calls = []
+
+    def fake_model(**settings):
+        def invoke(messages):
+            calls.append((settings, dict(messages)))
+            return SimpleNamespace(content="Local summary.")
+
+        return SimpleNamespace(invoke=invoke)
+
+    monkeypatch.setattr(langchain, "ChatOllama", fake_model)
+    summaries.local_summarizer("gemma3:4b")(tmp_path, "page.json")
+    [(settings, messages)] = calls
+    assert messages["human"] == text[:6_000]
+    assert settings["num_ctx"] == 8_192
+    # Even at one token per character, the prompt and the reply must fit.
+    assert len(messages["system"]) + len(messages["human"]) + settings["num_predict"] < settings["num_ctx"]
+    assert "Output only the summary" in messages["system"]
