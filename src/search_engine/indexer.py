@@ -9,6 +9,7 @@ Pipeline (developer-track constraints):
      NEAR_DUPLICATE_BITS bits) matches a page already indexed is not indexed.
      A current page is never dropped as a near-duplicate of an old revision,
      and an exact duplicate with a current URL replaces a kept revision URL.
+     Pages with no words are matched by URL only.
      Kept pages get sequential integer doc IDs. Every skipped page is logged
      in skipped.tsv.
   3. Add each kept page's postings to an in-memory dict, and write its links
@@ -348,7 +349,9 @@ def build_index(
 
                 # Is this page a duplicate of one we already indexed?
                 kept, kind = key_to_doc.get(key), "url"
-                if kept is None:
+                # Pages without words all look alike, so matching their text
+                # would merge unrelated pages and pool the links to them.
+                if kept is None and length > 0:
                     kept, kind = hash_to_doc.get(text_hash), "exact"
                 if kept is None and near_index is not None and length > 0:
                     # Old revisions are demoted in ranking, so one must not
@@ -360,11 +363,9 @@ def build_index(
                     duplicate_counts[kind] += 1
                     key_to_doc.setdefault(key, kept)
                     # The text is identical, so show the current page's URL
-                    # rather than an old revision's. (All empty pages share
-                    # one hash, so they say nothing about being the same page.)
+                    # rather than an old revision's.
                     kept_url = docs[kept]["url"]
-                    if (kind == "exact" and length > 0
-                            and is_revision_url(kept_url) and not is_revision_url(url)):
+                    if kind == "exact" and is_revision_url(kept_url) and not is_revision_url(url):
                         docs[kept]["url"] = url
                         url = kept_url      # the revision URL is the one dropped
                     skip_out.write(f"{url}\t{kind}_duplicate\t{docs[kept]['url']}\n")

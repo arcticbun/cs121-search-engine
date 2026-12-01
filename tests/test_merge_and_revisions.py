@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from search_engine import indexer
 from search_engine.indexer import build_index, merge_partials
+from search_engine.search import SearchEngine
 from search_engine.storage import DOCS_FILE, INDEX_FILE, LOOKUP_FILE, POSITIONS_FILE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,9 +78,24 @@ def test_exact_duplicate_replaces_revision_url(tmp_path):
     assert "https://a.test/start?rev=123\texact_duplicate\thttps://a.test/start\n" in skipped
 
 
-def test_empty_pages_never_exchange_urls(tmp_path):
-    _, _, urls = build(tmp_path, [("https://a.test/x?rev=1", ""), ("https://a.test/unrelated", "")])
-    assert urls == ["https://a.test/x?rev=1"]
+def test_unrelated_blank_pages_are_not_merged(tmp_path):
+    """Blank pages used to share one document, which pooled the links to all of them."""
+    index, stats, urls = build(tmp_path, [
+        ("https://a.test/x?rev=1", ""),
+        ("https://a.test/chen", "<html></html>"),
+        ("https://a.test/lopes", ""),
+        ("http://www.a.test/lopes/", ""),       # same URL: still a duplicate
+        ("https://a.test/hub", "staff <a href='/chen'>chen</a> <a href='/lopes'>lopes</a>"),
+    ])
+    assert urls == ["https://a.test/x?rev=1", "https://a.test/chen",
+                    "https://a.test/lopes", "https://a.test/hub"]
+    assert stats["duplicates_skipped"] == {"url": 1, "exact": 0, "near": 0}
+    with SearchEngine(index) as engine:
+        for name in ("chen", "lopes"):
+            found = {result.url for result in engine.search(name)}
+            assert found == {f"https://a.test/{name}", "https://a.test/hub"}
+        ranks = {doc["url"]: doc["pr"] for doc in engine.docs}
+    assert ranks["https://a.test/x?rev=1"] < ranks["https://a.test/chen"]
 
 
 def test_current_page_is_not_dropped_for_a_similar_revision(tmp_path):
