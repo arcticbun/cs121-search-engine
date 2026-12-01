@@ -37,20 +37,19 @@ optional labeled partial matches, soft-404 removal, and bounded-memory
 large-page parsing. TEST.txt documents the query evaluation and measurements.
 
 
-CURRENT INDEX (November 29, 2026)
+CURRENT INDEX (November 30, 2026)
 ---------------------------------
 
   Corpus files                                      55,393
-  Indexed documents                                 40,927
-  Skipped: same URL / exact dup / near-duplicate    1,612 / 2,990 / 9,816
+  Indexed documents                                 41,230
+  Skipped: same URL / exact dup / near-duplicate    1,612 / 2,687 / 9,816
   Skipped: error pages ("soft 404s")                48
   Unique tokens (stemmed)                           1,066,103
-  Retrieval files on disk                           481,730.8 KB
+  Retrieval files on disk                           481,082.6 KB
   Partial indexes offloaded before the merge        341 (plus 4 anchor-text partials)
-  Links between corpus pages (PageRank graph)       439,085
-  Build time with all optional files                821 s (part of it alongside
-                                                    another build)
-  Peak memory: building / searching                 337.6 MiB / 125.9 MiB
+  Links between corpus pages (PageRank graph)       439,292
+  Build time with all optional files                594 s
+  Peak memory: building / searching                 338.9 MiB / 123.6 MiB
 
 The retrieval files are index.bin, positions.bin, lookup.tsv, docs.json and
 format.json. The optional n-gram, HITS and summary files add about 612 MiB.
@@ -219,16 +218,18 @@ HOW THE INDEX WORKS
 3. Skip error pages and duplicates. A "soft 404" page, served normally but
    only saying the page doesn't exist, is not indexed. It's detected by an
    error phrase in the title (e.g. "page not found") or, on pages under 100
-   tokens, in the text (e.g. "does not appear to exist"). A page is not indexed
-   if its URL (ignoring http/https,
-   "www.", and a trailing slash), its exact text, or its 64-bit SimHash
-   (within 3 bits) matches a page already indexed. Near-duplicates are found
-   by splitting fingerprints into 4 bands of 16 bits, so a new page is only
-   compared with pages sharing a band. An old wiki revision never replaces a
-   current page: a current page is not dropped for resembling a revision, and
-   if a current page has exactly the same text as a kept revision, the current
-   page's URL is shown instead. Kept pages get sequential integer
-   document IDs, and every skip is logged in index/skipped.tsv.
+   tokens, in the text (e.g. "does not appear to exist"). A page is not
+   indexed if its URL (ignoring http/https, "www.", and a trailing slash), its
+   exact text, or its 64-bit SimHash (within 3 bits) matches a page already
+   indexed. Near-duplicates are found by splitting fingerprints into 4 bands
+   of 16 bits, so a new page is only compared with pages sharing a band. Pages
+   with no words are compared by URL only: their text is all alike, and
+   merging unrelated blank pages would pool their links and anchor text in one
+   document. An old wiki revision never replaces a current page: a current
+   page is not dropped for resembling a revision, and if a current page has
+   exactly the same text as a kept revision, the current page's URL is shown
+   instead. Kept pages get sequential integer document IDs, and every skip is
+   logged in index/skipped.tsv.
 
 4. Weight important words. Terms in title, h1-h3, b, and strong get a
    boosted term frequency, and the posting records which of those tags the
@@ -386,5 +387,5 @@ adjustments, regression tests, full-corpus verification, and documentation.
 
 Claude also reviewed the finished M3 code and wrote the batched merge, the
 old-revision duplicate fix, the threaded web server with summary error
-messages, the local summary input limits and prompt wording, their tests,
-and the related README.txt and TEST.txt updates.
+messages, the blank-page fix, the local summary input limits and prompt
+wording, their tests, and the related README.txt and TEST.txt updates.

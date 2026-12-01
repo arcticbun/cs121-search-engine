@@ -34,70 +34,80 @@ The two missing-term cases below use --partial; all others use strict AND.
 The evaluator also confirms that those two cases still return no results
 through the default strict API. Partial matching is not spelling correction.
 
-CURRENT RESULTS - NOVEMBER 29, 2026
+CURRENT RESULTS - NOVEMBER 30, 2026
 -----------------------------------
 
-These results follow changes F-H below and replace the older measurements,
-which are kept in the next two sections as a record of earlier versions.
+These results follow changes F-J below and replace the older measurements,
+which are kept in later sections as a record of earlier versions.
 
 Environment: macOS 27.2.1 arm64, Python 3.12.16; beautifulsoup4 4.15.0,
 lxml 6.1.3, NLTK 3.10.4, pytest 9.2.0. Full developer corpus; one build
 worker; built with --summaries --hits --ngrams under a 256 open-file limit.
 
   Corpus JSON files:                    55,393
-  Indexed documents:                    40,927
-  Skipped URL / exact / near duplicate: 1,612 / 2,990 / 9,816
+  Indexed documents:                    41,230
+  Skipped URL / exact / near duplicate: 1,612 / 2,687 / 9,816
   Skipped error pages:                  48
   Unique stemmed terms:                 1,066,103
   Page / anchor partial indexes:        341 / 4
-  Index build time:                     821.4 seconds (partly alongside
-                                        another build)
-  Retrieval files on disk:              493,292,370 bytes (470.4 MiB)
-  Peak indexing RSS:                    354,009,088 bytes (337.6 MiB)
-  Peak search RSS across query workers: 131,989,504 bytes (125.9 MiB)
-  Worst first/repeated query:           162.5 ms
-  Engine startup (separate):            348.4-376.7 ms
+  Index build time:                     594.1 seconds
+  Retrieval files on disk:              492,628,692 bytes (469.8 MiB)
+  Peak indexing RSS:                    355,336,192 bytes (338.9 MiB)
+  Peak search RSS across query workers: 129,564,672 bytes (123.6 MiB)
+  Worst first/repeated query:           129.8 ms
+  Engine startup (separate):            248.9-260.9 ms
 
 PASS: all 120 timed searches (24 queries x 5) were under 300 ms, and both
 memory peaks are smaller than the retrieval files, even without counting the
-optional n-gram, HITS and summary files. All 55 automated tests passed.
+optional n-gram, HITS and summary files. All 57 automated tests passed.
 
-The stress query (01) exceeds the preferred 100 ms target. The version before
-changes F-H took 160.8 ms at worst on the same machine, so those changes do not
-explain the difference from the November 19 and 24 timings. The evaluator uses
+The stress query (01) exceeds the preferred 100 ms target. The evaluator uses
 default ranking, without HITS or exact-phrase mode. A separate check with HITS
-and n-grams on took 2.7 s to start and peaked at 131 MiB. N-grams cut the
-exact-phrase search "of the" from 127 ms to 20 ms, and "1 2" from 130 to 9 ms.
+and n-grams on took 2.0 s to start and peaked at 133.9 MiB. N-grams cut the
+exact-phrase search "of the" from 102 ms to 20 ms, and "1 2" from 92 to 8 ms.
 
-Compared with that earlier version, the first result is the same for all 24
-queries. The top five changed for three queries: 07 and 21 gained the CBCL
-group's homepage, and one news article replaced another at the end of 12.
+An audit of the index found no errors in 8,301,823 postings or in any document
+norm or length. It also matched 2,883 sampled postings against freshly parsed
+pages, 150 AND queries against set intersection, and 51 n-gram phrases against
+token positions, with no differences.
+
+Compared with the November 29 index (before change J), the first result is the
+same for all 24 queries, and only the top five of query 12 changed. These
+single-term searches returned an unrelated blank page first before change J:
+redmiles, chen, cs122a, xml. The first three now return that person's or
+course's own page, and xml returns a course project page.
+
+November 29 (changes F-H): 40,927 documents, worst query 162.5 ms, peak RSS
+337.6 MiB building and 125.9 MiB searching. The version before F-H took
+160.8 ms at worst that day, so F-H did not slow searches. Compared with that
+version, the first result was the same for all 24 queries; 07 and 21 gained
+the CBCL group's homepage, and one news article replaced another in 12.
 
   No.   First (ms)   Max (ms)   Mode
-  01       162.5      162.5   AND
-  02        91.7       91.7   AND
-  03        73.8       73.8   AND
-  04        15.8       21.1   AND
-  05        16.1       19.4   AND
-  06         2.4        2.4   AND
-  07        10.2       10.2   AND
-  08         4.5        4.5   AND
-  09        14.2       14.2   AND
-  10         8.2        8.2   AND
-  11        18.4       18.4   AND
-  12         5.8        5.8   AND
-  13         9.5        9.5   AND
-  14         7.9        7.9   AND
-  15         8.9        8.9   AND
-  16         6.0        6.0   AND
-  17         9.4        9.4   AND
-  18         6.8        6.8   AND
-  19         3.6        3.6   AND
-  20         3.7        3.7   AND
-  21         5.2        5.2   partial
-  22         4.7        4.7   partial
-  23         8.5        8.5   AND
-  24         7.6        7.6   AND
+  01       129.8      129.8   AND
+  02        62.6       62.6   AND
+  03        54.7       54.7   AND
+  04        11.0       14.6   AND
+  05         9.9       12.9   AND
+  06         2.1        2.1   AND
+  07         7.4        7.4   AND
+  08         4.0        4.0   AND
+  09        10.7       10.7   AND
+  10         6.8        6.8   AND
+  11        14.5       14.5   AND
+  12         4.6        4.6   AND
+  13         6.7        6.7   AND
+  14         5.9        5.9   AND
+  15         6.9        6.9   AND
+  16         5.1        5.1   AND
+  17         7.4        7.4   AND
+  18         6.5        6.5   AND
+  19         3.0        3.0   AND
+  20         3.6        3.6   AND
+  21         4.5        4.5   partial
+  22         5.2        5.2   partial
+  23         7.0        7.0   AND
+  24         5.3        5.3   AND
 
 
 LOCAL SUMMARIES - NOVEMBER 30, 2026
@@ -120,11 +130,15 @@ Apple M2 Pro with 16 GB of memory. Times vary between runs.
 
 The 24 pages are the top four results of six queries, including all four
 required ones. The 68 are every page that reached the old 12,000-character
-limit in a random sample of 1,500. The search row repeats four queries while
-summaries run and is not the full evaluation. A missing model or a stopped
-Ollama gives a clear error. Summary accuracy was not scored. A small model
-makes mistakes; for example, it muddles the founding dates on the ICS About
-page.
+limit in a random sample of 1,500. They were measured on the November 29
+index, before change J. The search row repeats four queries while summaries
+run and is not the full evaluation. After change J, the 22 strict evaluation
+queries ran repeatedly with HITS during 64 summaries: 8,074 searches, none
+over 300 ms, slowest 168.6 ms. One earlier four-query run on the new index
+reached 273.7 ms; the machine's swap was nearly full when checked shortly
+afterward. A missing model or a stopped Ollama gives a clear error. Summary
+accuracy was not scored. A small model makes mistakes; for example, it muddles
+the founding dates on the ICS About page.
 
 
 FULL-CORPUS RECHECK - NOVEMBER 24, 2026
@@ -308,6 +322,13 @@ I. Limit local summaries to the first 6,000 characters and set an 8,192-token
    12,000 characters overflowed the 4,096-token context in use before. The
    prompt now asks for the summary with no introduction.
 
+J. Match pages with no words by URL only. Their text is all alike, so exact
+   duplicate removal had merged 300 unrelated blank pages into one. That page
+   collected all their links, reached the 9th-highest PageRank, and ranked
+   first for 32 of the 105 terms linked to it (with HITS on). Each blank page now keeps its
+   own links and anchor text. It affected none of the 24 queries' first results
+   and was found by auditing the index, not by the evaluation.
+
 No ranking rule checks for a specific evaluation query or preferred URL.
 Soft-404 removal and prevention of partial matches leaking into AND results
 were already present before this evaluation; their regression tests remain.
@@ -432,8 +453,8 @@ Tests cover strict AND and explicit fallback, tag/anchor weights, duplicates,
 soft 404s, PageRank, position scoring, sparse lookup boundaries, position reads
 restricted to the shortlist, general quality penalties, truncated indexes,
 serial/parallel output agreement, large-document parsing and hashing, batched
-merging under a low open-file limit, revisions versus duplicates, n-grams,
-HITS, summary requests (with a fake model), summary input limits, and
+merging under a low open-file limit, revisions versus duplicates, blank pages,
+n-grams, HITS, summary requests (with a fake model), summary input limits, and
 concurrent web searches. The local summary tests need langchain-ollama and are
 skipped without it. All 57 tests passed on November 30.
 
@@ -449,6 +470,9 @@ ASCII tokenization is retained; accent folding remains unimplemented.
 Broad numeric/stopword queries have ambiguous relevance. Partial matching
 can retrieve only the words that actually exist in the index. There is no
 claim of perfect ranking or a universal latency bound for arbitrary input.
+Near-duplicate removal makes some mistakes: in a random sample of 500 removed
+pages, 39 shared under 80% of their distinct words with the page kept, and 8
+shared under 50%. Most of the worst are data pages or logs.
 The measured full-index suite checks the required 300 ms limit, including
 each query's first execution after startup.
 
